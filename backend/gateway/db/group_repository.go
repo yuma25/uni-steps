@@ -25,9 +25,17 @@ func NewGroupRepository(db *sql.DB) port.GroupRepository {
 
 // Save はグループ情報を保存または更新する（Upsert）．
 func (r *groupRepository) Save(ctx context.Context, group *domain.Group) error {
+	group.LineChannelToken = strings.TrimSpace(group.LineChannelToken)
+	group.LineGroupID = strings.TrimSpace(group.LineGroupID)
+
+	// リマインド間隔が未設定または空の場合はデフォルト値をセット
+	if len(group.RemindIntervals) == 0 {
+		group.RemindIntervals = []int{1440, 60}
+	}
+
 	intervalsJSON, err := json.Marshal(group.RemindIntervals)
 	if err != nil {
-		intervalsJSON = []byte("[]")
+		intervalsJSON = []byte("[1440, 60]")
 	}
 
 	query := `
@@ -214,6 +222,9 @@ func (r *groupRepository) queryGroups(ctx context.Context, query string, args ..
 		}
 		if len(intervalsJSON) > 0 {
 			_ = json.Unmarshal(intervalsJSON, &g.RemindIntervals)
+		}
+		if len(g.RemindIntervals) == 0 {
+			g.RemindIntervals = []int{1440, 60}
 		}
 		g.Users = []*domain.User{}
 		groups = append(groups, &g)

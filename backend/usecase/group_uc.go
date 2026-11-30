@@ -3,6 +3,7 @@ package usecase
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/yuma25/uni-steps/domain"
@@ -138,15 +139,19 @@ func (uc *GroupUsecase) UpdateSettings(ctx context.Context, groupID string, user
 		return fmt.Errorf("この部屋の設定を変更する権限がない")
 	}
 
+	name = strings.TrimSpace(name)
 	if name != "" {
 		group.Name = name
 	}
+	if len(intervals) == 0 {
+		intervals = []int{1440, 60}
+	}
 	group.RemindIntervals = intervals
 	group.AICharacter = aiCharacter
-	group.LineChannelToken = lineToken
-	group.LineGroupID = lineGroupID
-	group.SummaryMorningTime = morningTime
-	group.SummaryEveningTime = eveningTime
+	group.LineChannelToken = strings.TrimSpace(lineToken)
+	group.LineGroupID = strings.TrimSpace(lineGroupID)
+	group.SummaryMorningTime = strings.TrimSpace(morningTime)
+	group.SummaryEveningTime = strings.TrimSpace(eveningTime)
 
 	// ③ データベースへ保存
 	if err := uc.groupRepo.Save(ctx, group); err != nil {

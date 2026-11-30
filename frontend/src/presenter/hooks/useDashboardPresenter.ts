@@ -12,7 +12,23 @@ export const useDashboardPresenter = (userId: string, groupId: string, initialGr
     if (initialGroup) return initialGroup;
     try {
       const cached = localStorage.getItem(`cached_group_${groupId}`);
-      if (cached) return JSON.parse(cached);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        // キャッシュ内に機密情報や個人情報が残っている場合は除外して保存し直す
+        let modified = false;
+        if (parsed.line_channel_token) {
+          delete parsed.line_channel_token;
+          modified = true;
+        }
+        if (parsed.users && parsed.users.length > 0) {
+          parsed.users = [];
+          modified = true;
+        }
+        if (modified) {
+          localStorage.setItem(`cached_group_${groupId}`, JSON.stringify(parsed));
+        }
+        return parsed;
+      }
     } catch {
       // ignore
     }
@@ -56,7 +72,10 @@ export const useDashboardPresenter = (userId: string, groupId: string, initialGr
     if (groupRes.status === 'fulfilled' && groupRes.value) {
       setGroup(groupRes.value);
       try {
-        localStorage.setItem(`cached_group_${groupId}`, JSON.stringify(groupRes.value));
+        // 機密情報（LINE Token）および個人情報（メンバーの氏名・メールアドレス一覧）を除外して安全にキャッシュする
+        const safeGroup: Partial<Group> = { ...groupRes.value, users: [] };
+        delete safeGroup.line_channel_token;
+        localStorage.setItem(`cached_group_${groupId}`, JSON.stringify(safeGroup));
       } catch {
         // ignore
       }

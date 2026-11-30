@@ -197,12 +197,16 @@ const DashboardPage = () => {
 
   const handleSaveSettings = async (e: FormEvent) => {
     e.preventDefault();
+    const intervals = settingsFormData.remind_intervals && settingsFormData.remind_intervals.length > 0
+      ? settingsFormData.remind_intervals
+      : [1440, 60];
+
     const ok = await updateGroupSettings(
-      settingsFormData.name,
-      settingsFormData.remind_intervals,
+      settingsFormData.name.trim(),
+      intervals,
       settingsFormData.ai_character,
-      settingsFormData.line_channel_token,
-      settingsFormData.line_group_id,
+      settingsFormData.line_channel_token.trim(),
+      settingsFormData.line_group_id.trim(),
       settingsFormData.summary_morning_time,
       settingsFormData.summary_evening_time
     );

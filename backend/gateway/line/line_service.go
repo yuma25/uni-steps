@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/line/line-bot-sdk-go/v8/linebot/messaging_api"
 	"github.com/yuma25/uni-steps/port"
@@ -35,13 +36,16 @@ func (s *LineService) SendGroupMessage(ctx context.Context, targetID string, mes
 		return fmt.Errorf("グループが存在しない")
 	}
 
+	token := strings.TrimSpace(group.LineChannelToken)
+	lineGroupID := strings.TrimSpace(group.LineGroupID)
+
 	// LINE 連携が設定されていない場合はスキップ
-	if group.LineChannelToken == "" || group.LineGroupID == "" {
+	if token == "" || lineGroupID == "" {
 		log.Printf("[LineService] グループ %s に LINE 連携が設定されていないためスキップした\n", targetID)
 		return nil
 	}
 
-	client, err := messaging_api.NewMessagingApiAPI(group.LineChannelToken)
+	client, err := messaging_api.NewMessagingApiAPI(token)
 	if err != nil {
 		return fmt.Errorf("LINE クライアントの作成に失敗した： %w", err)
 	}
@@ -51,7 +55,7 @@ func (s *LineService) SendGroupMessage(ctx context.Context, targetID string, mes
 	}
 
 	pushRequest := &messaging_api.PushMessageRequest{
-		To:       group.LineGroupID,
+		To:       lineGroupID,
 		Messages: []messaging_api.MessageInterface{textMessage},
 	}
 
