@@ -2,265 +2,263 @@ package usecase
 
 import (
 	"context"
-	"fmt"
+	"strings"
 	"time"
 
 	"github.com/yuma25/uni-steps/domain"
 	"github.com/yuma25/uni-steps/port"
 )
 
-// TaskUsecase は課題管理に関するビジネスロジックを担当する構造体である．
-type TaskUsecase struct {
-	taskRepo  port.TaskRepository   // 課題データの永続化を担うリポジトリである．
-	groupRepo port.GroupRepository  // グループ設定を取得するためのリポジトリである．
-	aiService port.AIService        // AI による文章生成（リマインド等）を担うサービスである．
-	scheduler port.SchedulerService // リマインド予約を管理するサービスである．
+// CreateTaskInput は手動課題作成の入力 DTO である．
+type CreateTaskInput struct {
+	Title       string
+	Subject     string
+	Description string
+	LinkURL     string
+	Deadline    *time.Time
+	AssigneeIDs []string
 }
 
-// NewTaskUsecase は TaskUsecase の新しいインスタンスを生成する．
-func NewTaskUsecase(tr port.TaskRepository, gr port.GroupRepository, ai port.AIService, sch port.SchedulerService) *TaskUsecase {
+// UpdateTaskInput は課題更新の入力 DTO である．
+type UpdateTaskInput struct {
+	Title       string
+	Subject     string
+	Description string
+	LinkURL     string
+	Deadline    *time.Time
+	AssigneeIDs []string // nil の場合は担当者を変更しない
+}
+
+// TaskUsecase は課題の CRUD と進捗管理のビジネスロジックを担当する．
+type TaskUsecase struct {
+	taskRepo  port.TaskRepository
+	groupRepo port.GroupRepository
+}
+
+func NewTaskUsecase(tr port.TaskRepository, gr port.GroupRepository) *TaskUsecase {
 	return &TaskUsecase{
 		taskRepo:  tr,
 		groupRepo: gr,
-		aiService: ai,
-		scheduler: sch,
 	}
 }
 
-// RegisterManualTask は UI から直接入力された情報に基づいて課題を登録するユースケースである．
-func (uc *TaskUsecase) RegisterManualTask(ctx context.Context, task *domain.Task) (*domain.Task, error) {
-	//　ドメイン層の初期設定とバリデーションを適用する（ダメなら即座に弾く）
-	task.SetupManualDefaults()
-	if err := task.Validate(); err != nil {
+func (uc *TaskUsecase) ListTasks(ctx context.Context, groupID, userID string, from, to *time.Time) ([]*domain.Task, error) {
+	role, err := uc.groupRepo.GetMemberRole(ctx, groupID, userID)
+	if err != nil {
 		return nil, err
 	}
-
-	// データの準備: 作成者 ID はドメインモデルにセットされた状態で渡される（Handler でセット）
-
-	// データベースへ保存: 何よりも先にDB永続化を確定させる
-	if err := uc.taskRepo.Save(ctx, task); err != nil {
-		return nil, fmt.Errorf("手動タスクの保存に失敗した： %w", err)
+	if role == "" {
+		return nil, domain.NewForbidden("このグループへのアクセス権限がありません")
 	}
-
-	// 副作用の実行: DB保存が成功した後にだけ、外部連携を行う（タイマー予約など）
-	group, _ := uc.groupRepo.FindByID(ctx, task.GroupID)
-	if group != nil && !task.Deadline.IsZero() && task.Deadline.After(time.Now()) {
-		hasPending := false
-		for _, up := range task.UserProgress {
-			if !up.IsCompleted {
-				hasPending = true
-				break
-			}
-		}
-		if hasPending {
-			for _, interval := range group.RemindIntervals {
-				_ = uc.scheduler.ScheduleTaskRemind(ctx, task, interval, group.AICharacter, task.Deadline.Add(-time.Duration(interval)*time.Minute))
-			}
-		}
-	}
-
-	// 結果の返却: 登録された課題オブジェクトを呼び出し元へ返す
-	return task, nil
+	return uc.taskRepo.FindByGroupID(ctx, groupID, from, to)
 }
 
-// ListGroupTasks は特定のグループの課題一覧を取得するユースケースである．
-func (uc *TaskUsecase) ListGroupTasks(ctx context.Context, groupID string) ([]*domain.Task, error) {
-	return uc.taskRepo.FindByGroupID(ctx, groupID)
+func (uc *TaskUsecase) CreateManualTask(ctx context.Context, groupID, creatorID string, input CreateTaskInput) (*domain.Task, error) {
+	role, err := uc.groupRepo.GetMemberRole(ctx, groupID, creatorID)
+	if err != nil {
+		return nil, err
+	}
+	if role == "" {
+		return nil, domain.NewForbidden("このグループへのアクセス権限がありません")
+	}
+
+	title := strings.TrimSpace(input.Title)
+	if title == "" {
+		return nil, domain.NewBadRequest("課題タイトルを入力してください")
+	}
+
+	linkURL := strings.TrimSpace(input.LinkURL)
+	if linkURL != "" && !strings.HasPrefix(linkURL, "http://") && !strings.HasPrefix(linkURL, "https://") {
+		return nil, domain.NewBadRequest("リンク URL は http:// または https:// で始まる形式で入力してください")
+	}
+
+	assigneeIDs := input.AssigneeIDs
+	if len(assigneeIDs) == 0 {
+		// 未指定時は作成者自身を担当者にする
+		assigneeIDs = []string{creatorID}
+	}
+
+	progresses := make([]*domain.TaskProgress, 0, len(assigneeIDs))
+	seen := make(map[string]bool)
+	for _, uid := range assigneeIDs {
+		if uid == "" || seen[uid] {
+			continue
+		}
+		seen[uid] = true
+		progresses = append(progresses, &domain.TaskProgress{
+			UserID:      uid,
+			IsCompleted: false,
+		})
+	}
+
+	creator := creatorID
+	task := &domain.Task{
+		GroupID:          groupID,
+		Source:           domain.SourceManual,
+		CreatorID:        &creator,
+		Title:            title,
+		Subject:          strings.TrimSpace(input.Subject),
+		Description:      strings.TrimSpace(input.Description),
+		LinkURL:          linkURL,
+		Deadline:         input.Deadline,
+		IsLMSDeadlineSet: false,
+		Progresses:       progresses,
+	}
+
+	return uc.taskRepo.Create(ctx, task)
 }
 
-// UpdateTask は課題の情報を更新するユースケースである．
-func (uc *TaskUsecase) UpdateTask(ctx context.Context, taskID string, input *domain.Task, operatorID string) (*domain.Task, error) {
+func (uc *TaskUsecase) UpdateTask(ctx context.Context, taskID, operatorID string, input UpdateTaskInput) (*domain.Task, error) {
 	existing, err := uc.taskRepo.FindByID(ctx, taskID)
 	if err != nil {
 		return nil, err
 	}
 	if existing == nil {
-		return nil, fmt.Errorf("更新対象の課題が見つからない")
+		return nil, domain.NewNotFound("課題が見つかりません")
 	}
 
-	// 期限を過ぎた手動課題の編集を禁止する．
-	if existing.Source == domain.SourceManual && !existing.Deadline.IsZero() && existing.Deadline.Before(time.Now()) {
-		return nil, fmt.Errorf("期限を過ぎた手動課題は編集できない")
+	role, err := uc.groupRepo.GetMemberRole(ctx, existing.GroupID, operatorID)
+	if err != nil {
+		return nil, err
+	}
+	if role == "" {
+		return nil, domain.NewForbidden("このグループへのアクセス権限がありません")
 	}
 
-	// 部屋の設定を取得
-	group, _ := uc.groupRepo.FindByID(ctx, existing.GroupID)
-	if group == nil {
-		return nil, fmt.Errorf("所属グループが見つからない")
+	isOwner := role == domain.RoleOwner
+	isCreator := existing.CreatorID != nil && *existing.CreatorID == operatorID
+
+	newTitle := strings.TrimSpace(input.Title)
+	if newTitle == "" {
+		newTitle = existing.Title
+	}
+	newSubject := strings.TrimSpace(input.Subject)
+	newDescription := strings.TrimSpace(input.Description)
+	newLinkURL := strings.TrimSpace(input.LinkURL)
+	if newLinkURL != "" && !strings.HasPrefix(newLinkURL, "http://") && !strings.HasPrefix(newLinkURL, "https://") {
+		return nil, domain.NewBadRequest("リンク URL は http:// または https:// で始まる形式で入力してください")
 	}
 
-	// 権限チェック
-	// タイトルや期限の変更は，作成者 または グループオーナーのみ可能である．
-	isCreator := existing.CreatorID == operatorID
-	isOwner := group.OwnerID == operatorID
+	contentChanged := newTitle != existing.Title ||
+		newSubject != existing.Subject ||
+		newDescription != existing.Description ||
+		newLinkURL != existing.LinkURL ||
+		!equalTimePtr(existing.Deadline, input.Deadline)
 
-	// 秒単位での期限比較（タイムゾーンやミリ秒のズレによる誤判定を防ぐ）
-	isDeadlineChanged := existing.Deadline.Unix() != input.Deadline.Unix()
-	isSubjectChanged := existing.Subject != input.Subject
-	isRecurrenceChanged := existing.Recurrence.Type != input.Recurrence.Type
-
-	if input.Title != existing.Title || isDeadlineChanged || isSubjectChanged || isRecurrenceChanged {
+	if contentChanged {
 		if existing.Source == domain.SourceManual {
 			if !isCreator && !isOwner {
-				return nil, fmt.Errorf("タイトルや期限、科目名、繰り返し設定の変更は，作成者またはオーナーのみ可能である")
+				return nil, domain.NewForbidden("課題内容の編集は作成者またはグループオーナーのみ可能です")
 			}
-			existing.Title = input.Title
+			existing.Title = newTitle
+			existing.Subject = newSubject
+			existing.Description = newDescription
+			existing.LinkURL = newLinkURL
 			existing.Deadline = input.Deadline
-			existing.Recurrence = input.Recurrence
 		} else {
-			// LMS課題の場合、LMSで期限未定の場合のみUni-Steps上で期限を設定・変更可能
+			// Classroom 課題は科目・説明・リンクの補足と，LMS 期限未定時のみ締切設定を許可
+			existing.Subject = newSubject
+			existing.Description = newDescription
+			if newLinkURL != "" {
+				existing.LinkURL = newLinkURL
+			}
 			if !existing.IsLMSDeadlineSet {
 				existing.Deadline = input.Deadline
 			}
 		}
-		// 科目名（授業名）は手動課題・LMS課題を問わず設定・更新可能
-		existing.Subject = input.Subject
 	}
 
-	// 進捗状況（該当者）の更新は，グループメンバーであれば誰でも可能とする（仕様）．
-	if input.UserProgress != nil {
-		inputUserIDs := make(map[string]*domain.TaskUserProgress)
-		for _, up := range input.UserProgress {
-			inputUserIDs[up.UserID] = up
-		}
-		newProgress := []*domain.TaskUserProgress{}
-		for _, ep := range existing.UserProgress {
-			if _, ok := inputUserIDs[ep.UserID]; ok {
-				newProgress = append(newProgress, ep)
-				delete(inputUserIDs, ep.UserID)
+	if input.AssigneeIDs != nil {
+		// 担当者が 0 人になったら課題を自動削除
+		if len(input.AssigneeIDs) == 0 {
+			if err := uc.taskRepo.Delete(ctx, taskID); err != nil {
+				return nil, err
 			}
+			return nil, nil
 		}
-		for _, up := range inputUserIDs {
-			up.TaskID = taskID
-			if up.UpdatedAt.IsZero() {
-				up.UpdatedAt = time.Now()
-			}
-			newProgress = append(newProgress, up)
-		}
-		existing.UserProgress = newProgress
-	}
 
-	// 担当者が一人もいなくなった場合は，課題を自動的に削除する．
-	if len(existing.UserProgress) == 0 {
-		_ = uc.taskRepo.Delete(ctx, taskID)
-		return nil, nil // 削除されたことを示すため nil を返す．
-	}
+		existingMap := make(map[string]*domain.TaskProgress, len(existing.Progresses))
+		for _, p := range existing.Progresses {
+			existingMap[p.UserID] = p
+		}
 
-	// データベースへ保存
-	if err := uc.taskRepo.Save(ctx, existing); err != nil {
-		return nil, err
-	}
-
-	// 副作用の実行: DB保存が成功した後にだけ、外部連携を行う（リマインドの再予約・キャンセル）
-	if !existing.Deadline.IsZero() {
-		hasPending := false
-		for _, up := range existing.UserProgress {
-			if !up.IsCompleted {
-				hasPending = true
-				break
+		newProgresses := make([]*domain.TaskProgress, 0, len(input.AssigneeIDs))
+		seen := make(map[string]bool)
+		for _, uid := range input.AssigneeIDs {
+			if uid == "" || seen[uid] {
+				continue
+			}
+			seen[uid] = true
+			if ep, ok := existingMap[uid]; ok {
+				newProgresses = append(newProgresses, ep)
+			} else {
+				newProgresses = append(newProgresses, &domain.TaskProgress{
+					TaskID:      taskID,
+					UserID:      uid,
+					IsCompleted: false,
+					UpdatedAt:   time.Now(),
+				})
 			}
 		}
-		if hasPending {
-			for _, interval := range group.RemindIntervals {
-				_ = uc.scheduler.ScheduleTaskRemind(ctx, existing, interval, group.AICharacter, existing.Deadline.Add(-time.Duration(interval)*time.Minute))
-			}
-		} else {
-			_ = uc.scheduler.CancelTaskReminds(ctx, taskID)
-		}
+		existing.Progresses = newProgresses
 	} else {
-		_ = uc.scheduler.CancelTaskReminds(ctx, taskID)
+		existing.Progresses = nil // nil のまま渡して既存進捗を維持
 	}
 
-	// 結果の返却
-	return existing, nil
+	return uc.taskRepo.Update(ctx, existing)
 }
 
-// DeleteTask は課題を削除する．作成者またはオーナーのみ可能である．
-func (uc *TaskUsecase) DeleteTask(ctx context.Context, taskID string, operatorID string) error {
-	task, err := uc.taskRepo.FindByID(ctx, taskID)
+func (uc *TaskUsecase) ToggleProgress(ctx context.Context, taskID, userID string) (bool, error) {
+	existing, err := uc.taskRepo.FindByID(ctx, taskID)
+	if err != nil {
+		return false, err
+	}
+	if existing == nil {
+		return false, domain.NewNotFound("課題が見つかりません")
+	}
+	if existing.Source == domain.SourceGoogleClassroom {
+		return false, domain.NewBadRequest("Google Classroom の課題は手動で完了状態を変更できません（Classroom 上で提出後に同期してください）")
+	}
+
+	role, err := uc.groupRepo.GetMemberRole(ctx, existing.GroupID, userID)
+	if err != nil {
+		return false, err
+	}
+	if role == "" {
+		return false, domain.NewForbidden("このグループへのアクセス権限がありません")
+	}
+
+	return uc.taskRepo.ToggleProgress(ctx, taskID, userID)
+}
+
+func (uc *TaskUsecase) DeleteTask(ctx context.Context, taskID, operatorID string) error {
+	existing, err := uc.taskRepo.FindByID(ctx, taskID)
 	if err != nil {
 		return err
 	}
-	if task == nil {
-		return fmt.Errorf("課題が見つからない")
+	if existing == nil {
+		return domain.NewNotFound("課題が見つかりません")
 	}
 
-	group, _ := uc.groupRepo.FindByID(ctx, task.GroupID)
-	if group == nil {
-		return fmt.Errorf("所属グループが見つからない")
+	role, err := uc.groupRepo.GetMemberRole(ctx, existing.GroupID, operatorID)
+	if err != nil {
+		return err
 	}
-
-	if task.CreatorID != operatorID && group.OwnerID != operatorID {
-		return fmt.Errorf("課題の削除は作成者またはオーナーのみ可能である")
+	isOwner := role == domain.RoleOwner
+	isCreator := existing.CreatorID != nil && *existing.CreatorID == operatorID
+	if !isOwner && !isCreator {
+		return domain.NewForbidden("課題の削除は作成者またはグループオーナーのみ可能です")
 	}
-
-	// 全員の通知をキャンセル
-	_ = uc.scheduler.CancelTaskReminds(ctx, taskID)
 
 	return uc.taskRepo.Delete(ctx, taskID)
 }
 
-// ToggleUserCompletion は特定のユーザーの課題完了状態を反転させる．
-func (uc *TaskUsecase) ToggleUserCompletion(ctx context.Context, taskID, userID string) error {
-	task, err := uc.taskRepo.FindByID(ctx, taskID)
-	if err != nil {
-		return err
+func equalTimePtr(a, b *time.Time) bool {
+	if a == nil && b == nil {
+		return true
 	}
-	if task == nil {
-		return fmt.Errorf("課題が見つからない")
+	if a == nil || b == nil {
+		return false
 	}
-
-	// 期限を過ぎた手動課題の完了トグル操作を禁止する．
-	if task.Source == domain.SourceManual && !task.Deadline.IsZero() && task.Deadline.Before(time.Now()) {
-		return fmt.Errorf("期限を過ぎた手動課題の完了状態は変更できない")
-	}
-
-	group, _ := uc.groupRepo.FindByID(ctx, task.GroupID)
-
-	found := false
-	for i, up := range task.UserProgress {
-		if up.UserID == userID {
-			task.UserProgress[i].IsCompleted = !task.UserProgress[i].IsCompleted
-			task.UserProgress[i].UpdatedAt = time.Now()
-			found = true
-			break
-		}
-	}
-
-	if !found {
-		task.UserProgress = append(task.UserProgress, &domain.TaskUserProgress{
-			TaskID:      taskID,
-			UserID:      userID,
-			IsCompleted: true,
-			UpdatedAt:   time.Now(),
-		})
-	}
-
-	// 全員が完了したか確認
-	allCompleted := true
-	for _, up := range task.UserProgress {
-		if !up.IsCompleted {
-			allCompleted = false
-			break
-		}
-	}
-
-	// データベースへ保存（更新された完了状態を保存）
-	if err := uc.taskRepo.Save(ctx, task); err != nil {
-		return err
-	}
-
-	// 副作用の実行: DB保存が成功した後にだけ、外部連携を行う（タイマー解除または再設定）
-	if allCompleted {
-		// 全員完了した場合はタイマーをキャンセル
-		_ = uc.scheduler.CancelTaskReminds(ctx, taskID)
-	} else if !allCompleted && group != nil && !task.Deadline.IsZero() {
-		// 未完了者がいる状態で完了状態が外れた（未完了に戻った）場合、リマインドを再設定
-		for _, interval := range group.RemindIntervals {
-			_ = uc.scheduler.ScheduleTaskRemind(ctx, task, interval, group.AICharacter, task.Deadline.Add(-time.Duration(interval)*time.Minute))
-		}
-	}
-
-	// 結果の返却
-	return nil
+	return a.Unix() == b.Unix()
 }

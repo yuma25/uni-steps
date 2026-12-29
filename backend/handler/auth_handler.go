@@ -3,37 +3,41 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 	"github.com/yuma25/uni-steps/domain"
-	"github.com/yuma25/uni-steps/port"
+	"github.com/yuma25/uni-steps/infra"
+	"github.com/yuma25/uni-steps/usecase"
 	"golang.org/x/oauth2"
 )
 
-// AuthHandler は Google OAuth 2.0 による認証を管理するハンドラーである．
+const oauthStateCookieName = "oauth_state"
+
+// AuthHandler は Google OAuth 2.0 およびセッション認証エンドポイントを担当する．
 type AuthHandler struct {
-	userRepo port.UserRepository // ユーザー情報を保存するためのリポジトリである．
-	oauthCfg *oauth2.Config      // Google OAuth 2.0 の設定情報である．
+	authUC   *usecase.AuthUsecase
+	oauthCfg *oauth2.Config
+	cfg      *infra.Config
 }
 
-// NewAuthHandler は AuthHandler を初期化し，ルーティングを登録する．
-func NewAuthHandler(e *echo.Echo, ur port.UserRepository, cfg *oauth2.Config) {
+func NewAuthHandler(e *echo.Echo, authUC *usecase.AuthUsecase, oauthCfg *oauth2.Config, cfg *infra.Config, authMW echo.MiddlewareFunc) {
 	h := &AuthHandler{
-		userRepo: ur,
-		oauthCfg: cfg,
+		authUC:   authUC,
+		oauthCfg: oauthCfg,
+		cfg:      cfg,
 	}
+
 	e.GET("/api/auth/google/login", h.GoogleLogin)
 	e.GET("/api/auth/google/callback", h.GoogleCallback)
+	e.POST("/api/auth/logout", h.Logout, authMW)
+	e.GET("/api/me", h.GetMe, authMW)
 }
 
-// getOAuthConfig はホスト名に応じて適切な RedirectURL を設定した OAuth 設定を返す．
-// 開発環境（localhost）からのリクエスト時は自動でローカル用 URL を割り当てる．
 func (h *AuthHandler) getOAuthConfig(c echo.Context) oauth2.Config {
 	cfg := *h.oauthCfg
 	host := c.Request().Host
@@ -43,118 +47,154 @@ func (h *AuthHandler) getOAuthConfig(c echo.Context) oauth2.Config {
 	return cfg
 }
 
-// GoogleLogin は Google の認可画面へリダイレクトする．
-func (h *AuthHandler) GoogleLogin(c echo.Context) error {
-	// CSRF 対策としてランダムな文字列（state）を生成する．
-	state := uuid.New().String()
+func (h *AuthHandler) isSecureRequest(c echo.Context) bool {
+	return h.cfg.IsProduction() ||
+		c.Scheme() == "https" ||
+		c.Request().Header.Get("X-Forwarded-Proto") == "https"
+}
 
-	isSecure := os.Getenv("GO_ENV") == "production" || c.Scheme() == "https" || c.Request().Header.Get("X-Forwarded-Proto") == "https"
-
-	// state を Cookie に保存する（ブラウザ側で保持させ，Callback 時に検証する）．
-	cookie := &http.Cookie{
-		Name:     "oauth_state",
-		Value:    state,
-		Expires:  time.Now().Add(15 * time.Minute), // 15 分間有効
-		HttpOnly: true,                             // JavaScript からアクセス不可
-		Secure:   isSecure,                         // HTTPS または本番環境で true
-		Path:     "/",
-		SameSite: http.SameSiteLaxMode,
+func (h *AuthHandler) sessionCookieSameSite(isSecure bool) http.SameSite {
+	if isSecure {
+		// Vercel (uni-steps.vercel.app) <-> Render (uni-steps.onrender.com) 間で Cookie を送信可能にする
+		return http.SameSiteNoneMode
 	}
-	c.SetCookie(cookie)
+	return http.SameSiteLaxMode
+}
+
+// GoogleLogin は CSRF 対策用 state Cookie を設定し，Google 認可画面へリダイレクトする．
+func (h *AuthHandler) GoogleLogin(c echo.Context) error {
+	state := uuid.NewString()
+	c.SetCookie(&http.Cookie{
+		Name:     oauthStateCookieName,
+		Value:    state,
+		Expires:  time.Now().Add(15 * time.Minute),
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   h.isSecureRequest(c),
+		SameSite: http.SameSiteLaxMode,
+	})
 
 	cfg := h.getOAuthConfig(c)
 	url := cfg.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.ApprovalForce)
 	return c.Redirect(http.StatusTemporaryRedirect, url)
 }
 
-// GoogleCallback は Google からの認可コードを受け取り，ユーザー情報の取得・保存・ログインを行う．
+// GoogleCallback は Google 認可コードを受け取り，ユーザー Upsert ＋ HttpOnly セッション Cookie を発行する．
 func (h *AuthHandler) GoogleCallback(c echo.Context) error {
-	// state の検証を行う（CSRF 対策）．
 	state := c.QueryParam("state")
-	cookie, err := c.Cookie("oauth_state")
-	if err != nil {
-		log.Printf("[AuthHandler] Cookie取得エラー (oauth_state が存在しない/ブロックされた): %v", err)
-		return c.JSON(http.StatusForbidden, map[string]string{"error": "不正なリクエスト（state 不一致: Cookieが送信されませんでした）が検出された"})
-	}
-	if state == "" || state != cookie.Value {
-		log.Printf("[AuthHandler] state 不一致: queryState=%s, cookieState=%s", state, cookie.Value)
-		return c.JSON(http.StatusForbidden, map[string]string{"error": "不正なリクエスト（state 不一致）が検出された"})
+	cookie, err := c.Cookie(oauthStateCookieName)
+	if err != nil || state == "" || state != cookie.Value {
+		slog.Warn("OAuth state 検証失敗", "error", err)
+		return domain.NewForbidden("不正な認証リクエスト（state 不一致）が検出されました")
 	}
 
-	// 使用済みの Cookie を削除する．
+	isSecure := h.isSecureRequest(c)
+
+	// 使用済み state Cookie を削除
 	c.SetCookie(&http.Cookie{
-		Name:     "oauth_state",
+		Name:     oauthStateCookieName,
 		Value:    "",
 		MaxAge:   -1,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   c.Scheme() == "https" || c.Request().Header.Get("X-Forwarded-Proto") == "https" || os.Getenv("GO_ENV") == "production",
+		Secure:   isSecure,
 		SameSite: http.SameSiteLaxMode,
 	})
 
 	code := c.QueryParam("code")
 	if code == "" {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "認可コードが提供されていない"})
+		return domain.NewBadRequest("認可コードが提供されていません")
 	}
 
 	cfg := h.getOAuthConfig(c)
-
-	// 認可コードをアクセストークンと交換する．
 	token, err := cfg.Exchange(c.Request().Context(), code)
 	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "トークンの交換に失敗した"})
+		slog.Error("Google トークン交換失敗", "error", err)
+		return fmt.Errorf("トークン交換に失敗しました: %w", err)
 	}
 
-	// Google の UserInfo API からユーザーのプロフィールを取得する．
 	client := cfg.Client(c.Request().Context(), token)
 	resp, err := client.Get("https://www.googleapis.com/oauth2/v3/userinfo")
 	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "ユーザー情報の取得に失敗した"})
+		return fmt.Errorf("Google ユーザー情報の取得に失敗しました: %w", err)
 	}
 	defer resp.Body.Close()
 
 	var googleUser struct {
-		Sub   string `json:"sub"`
-		Email string `json:"email"`
-		Name  string `json:"name"`
+		Email   string `json:"email"`
+		Name    string `json:"name"`
+		Picture string `json:"picture"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&googleUser); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "ユーザー情報の解析に失敗した"})
+		return fmt.Errorf("Google ユーザー情報の解析に失敗しました: %w", err)
+	}
+	if googleUser.Email == "" {
+		return domain.NewBadRequest("Google アカウントのメールアドレスを取得できませんでした")
 	}
 
-	// 3．メールアドレスを元に，既存ユーザーか新規ユーザーかを判定する．
-	user, err := h.userRepo.FindByEmail(c.Request().Context(), googleUser.Email)
+	var expiry *time.Time
+	if !token.Expiry.IsZero() {
+		t := token.Expiry
+		expiry = &t
+	}
+
+	_, rawSessionToken, expiresAt, err := h.authUC.LoginWithGoogle(c.Request().Context(), &domain.User{
+		Name:               googleUser.Name,
+		Email:              googleUser.Email,
+		AvatarURL:          googleUser.Picture,
+		GoogleAccessToken:  token.AccessToken,
+		GoogleRefreshToken: token.RefreshToken,
+		GoogleTokenExpiry:  expiry,
+	})
 	if err != nil {
-		log.Printf("[Auth] FindByEmail エラー (email: %s): %v\n", googleUser.Email, err)
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "データベース検索に失敗した"})
+		return err
 	}
 
-	if user == nil {
-		// 新規ユーザー登録（サインアップ）
-		user = &domain.User{
-			ID:    uuid.New().String(),
-			Name:  googleUser.Name,
-			Email: googleUser.Email,
-		}
-	}
+	// HttpOnly セッション Cookie を発行（URL に user_id を露出しない）
+	c.SetCookie(&http.Cookie{
+		Name:     SessionCookieName,
+		Value:    rawSessionToken,
+		Expires:  expiresAt,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isSecure,
+		SameSite: h.sessionCookieSameSite(isSecure),
+	})
 
-	// トークン情報を更新して保存する．
-	user.GoogleAccessToken = token.AccessToken
-	if token.RefreshToken != "" {
-		user.GoogleRefreshToken = token.RefreshToken
-	}
-	user.GoogleTokenExpiry = token.Expiry
-
-	if err := h.userRepo.Save(c.Request().Context(), user); err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "ユーザー情報の保存に失敗した"})
-	}
-
-	// ダッシュボードへリダイレクトする．
+	frontendURL := h.cfg.FrontendURL
 	host := c.Request().Host
-	frontendUrl := os.Getenv("FRONTEND_URL")
-	if strings.HasPrefix(host, "localhost") || strings.HasPrefix(host, "127.0.0.1") || frontendUrl == "" {
-		frontendUrl = "http://localhost:5173"
+	if strings.HasPrefix(host, "localhost") || strings.HasPrefix(host, "127.0.0.1") {
+		frontendURL = "http://localhost:5173"
 	}
-	redirectUrl := frontendUrl + "/select-group?user_id=" + user.ID
-	return c.Redirect(http.StatusTemporaryRedirect, redirectUrl)
+	return c.Redirect(http.StatusTemporaryRedirect, strings.TrimRight(frontendURL, "/")+"/select-group")
+}
+
+// Logout はセッションを DB から削除し，Cookie をクリアする．
+func (h *AuthHandler) Logout(c echo.Context) error {
+	if cookie, err := c.Cookie(SessionCookieName); err == nil && cookie.Value != "" {
+		_ = h.authUC.Logout(c.Request().Context(), cookie.Value)
+	}
+
+	isSecure := h.isSecureRequest(c)
+	c.SetCookie(&http.Cookie{
+		Name:     SessionCookieName,
+		Value:    "",
+		MaxAge:   -1,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isSecure,
+		SameSite: h.sessionCookieSameSite(isSecure),
+	})
+
+	return c.NoContent(http.StatusNoContent)
+}
+
+// GetMe はログイン中のユーザー情報を返す．
+func (h *AuthHandler) GetMe(c echo.Context) error {
+	userID := GetUserID(c)
+	me, err := h.authUC.GetMe(c.Request().Context(), userID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, me)
 }

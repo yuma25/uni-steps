@@ -2,7 +2,7 @@ name: Backend CI
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main, develop, redesign/v2 ]
     paths:
       - 'backend/**'
       - '.github/workflows/backend.yml'
@@ -14,7 +14,7 @@ on:
 
 jobs:
   check-backend:
-    name: Go Lint & Build Check
+    name: Go Format, Vet & Build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -32,8 +32,9 @@ jobs:
 
       - name: Check Format
         run: |
-          if [ -n "$(go fmt ./...)" ]; then
-            echo "Format check failed. Please run 'go fmt ./...' locally."
+          if [ -n "$(gofmt -l .)" ]; then
+            echo "Format check failed. Please run 'gofmt -w .' locally."
+            gofmt -l .
             exit 1
           fi
 

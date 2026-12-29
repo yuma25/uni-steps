@@ -2,80 +2,103 @@ package main
 
 import (
 	"context"
-	"log"
+	"errors"
+	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
-	"github.com/joho/godotenv"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 	"github.com/yuma25/uni-steps/di"
+	"github.com/yuma25/uni-steps/handler"
 )
 
 func main() {
-	// 0. タイムゾーンを日本時間 (JST) に設定する．
-	loc, err := time.LoadLocation("Asia/Tokyo")
-	if err != nil {
-		log.Printf("タイムゾーンの読み込みに失敗した（デフォルトを使用する）： %v\n", err)
-	} else {
+	// 日本時間 (JST) をデフォルトタイムゾーンに設定
+	if loc, err := time.LoadLocation("Asia/Tokyo"); err == nil {
 		time.Local = loc
 	}
 
-	// 1. 環境変数の読み込み (.env から一元管理)
-	_ = godotenv.Load()
+	// JSON 構造化ロガーを初期化
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	})))
 
-	// 2. DI コンテナによる全レイヤーの初期化
-	container, err := di.NewContainer()
+	ctx := context.Background()
+	container, err := di.NewContainer(ctx)
 	if err != nil {
-		log.Fatalf("DI コンテナの初期化に失敗した: %v", err)
+		slog.Error("DI コンテナの初期化に失敗しました", "error", err)
+		os.Exit(1)
 	}
+	defer container.Close()
 
-	// 3. 起動時に全グループのサマリー配信タイマーを初期予約する（常駐タイマー方式）
-	if err := container.SummaryUsecase.ScheduleAllSummaries(context.Background()); err != nil {
-		log.Printf("[Summary] サマリータイマー初期予約エラー: %v\n", err)
-	}
+	e := echo.New()
+	e.HideBanner = true
+	e.HidePort = true
+	e.HTTPErrorHandler = handler.CustomHTTPErrorHandler
 
-	// 4. 6時間ごとに全グループの課題を自動同期するバックグラウンド処理
-	go func() {
-		ticker := time.NewTicker(6 * time.Hour)
-		defer ticker.Stop()
-
-		for range ticker.C {
-			ctx := context.Background()
-			log.Println("[AutoSync] 自動一括同期処理を開始中...")
-			if err := container.SyncUsecase.SyncAllGroups(ctx); err != nil {
-				log.Printf("[AutoSync] 自動一括同期エラー: %v\n", err)
-			} else {
-				log.Println("[AutoSync] 自動一括同期処理が正常に完了した")
+	e.Use(middleware.Recover())
+	e.Use(middleware.RequestLoggerWithConfig(middleware.RequestLoggerConfig{
+		LogStatus:  true,
+		LogURI:     true,
+		LogMethod:  true,
+		LogLatency: true,
+		LogError:   true,
+		LogValuesFunc: func(c echo.Context, v middleware.RequestLoggerValues) error {
+			attrs := []any{
+				"method", v.Method,
+				"uri", v.URI,
+				"status", v.Status,
+				"latency_ms", v.Latency.Milliseconds(),
 			}
+			if v.Error != nil {
+				attrs = append(attrs, "error", v.Error.Error())
+				slog.Warn("request", attrs...)
+			} else {
+				slog.Info("request", attrs...)
+			}
+			return nil
+		},
+	}))
+
+	allowOrigins := []string{"http://localhost:5173", "https://uni-steps.vercel.app"}
+	if container.Config.FrontendURL != "" &&
+		container.Config.FrontendURL != "http://localhost:5173" &&
+		container.Config.FrontendURL != "https://uni-steps.vercel.app" {
+		allowOrigins = append(allowOrigins, container.Config.FrontendURL)
+	}
+	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
+		AllowOrigins:     allowOrigins,
+		AllowCredentials: true,
+		AllowHeaders:     []string{echo.HeaderOrigin, echo.HeaderContentType, echo.HeaderAccept, echo.HeaderAuthorization},
+		AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
+	}))
+
+	// 全ハンドラー登録
+	container.RegisterHandlers(e)
+
+	// グレースフルシャットダウン対応サーバー起動
+	go func() {
+		addr := ":" + container.Config.Port
+		slog.Info("Uni-Steps v2 API サーバーを起動しました", "addr", addr, "env", container.Config.Env)
+		if err := e.Start(addr); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("サーバー異常終了", "error", err)
+			os.Exit(1)
 		}
 	}()
 
-	// 5. Echo サーバーの初期化
-	e := echo.New()
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
+	<-quit
 
-	e.Use(middleware.LoggerWithConfig(middleware.LoggerConfig{
-		Format: "{\n  \"time\": \"${time_rfc3339}\",\n  \"method\": \"${method}\",\n  \"uri\": \"${uri}\",\n  \"status\": ${status},\n  \"latency\": \"${latency_human}\"\n}\n",
-	}))
-
-	e.Use(middleware.Recover())
-	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins: []string{"http://localhost:5173", "https://uni-steps.vercel.app"},
-		AllowHeaders: []string{echo.HeaderOrigin, echo.HeaderContentType, echo.HeaderAccept},
-	}))
-
-	e.GET("/health", func(c echo.Context) error {
-		return c.String(http.StatusOK, "Uni-Steps API is running")
-	})
-
-	// 6. ハンドラーの登録
-	container.RegisterHandlers(e)
-
-	// 7. サーバー起動
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
+	slog.Info("シャットダウンを開始します...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.Shutdown(shutdownCtx); err != nil {
+		slog.Error("シャットダウンエラー", "error", err)
 	}
-	e.Logger.Fatal(e.Start(":" + port))
+	slog.Info("シャットダウン完了")
 }

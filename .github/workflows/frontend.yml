@@ -2,7 +2,7 @@ name: Frontend CI
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main, develop, redesign/v2 ]
     paths:
       - 'frontend/**'
       - '.github/workflows/frontend.yml'
@@ -14,7 +14,7 @@ on:
 
 jobs:
   check-frontend:
-    name: Lint & TypeCheck & Build
+    name: Lint, TypeCheck & Build
     runs-on: ubuntu-latest
     defaults:
       run:

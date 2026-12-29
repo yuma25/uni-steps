@@ -9,17 +9,20 @@ import (
 	"github.com/yuma25/uni-steps/domain"
 	"github.com/yuma25/uni-steps/port"
 	"golang.org/x/oauth2"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/api/classroom/v1"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
 
-// GoogleClassroomService は port.LMSService インターフェースを実装する構造体である．
+// GoogleClassroomService は Google Classroom API v1 から課題と提出状況を高速並列取得するゲートウェイである．
 type GoogleClassroomService struct {
 	userRepo port.UserRepository
 	oauthCfg *oauth2.Config
 }
 
-// NewGoogleClassroomService は GoogleClassroomService の新しいインスタンスを生成する．
+var _ port.LMSService = (*GoogleClassroomService)(nil)
+
 func NewGoogleClassroomService(ur port.UserRepository, cfg *oauth2.Config) *GoogleClassroomService {
 	return &GoogleClassroomService{
 		userRepo: ur,
@@ -27,160 +30,183 @@ func NewGoogleClassroomService(ur port.UserRepository, cfg *oauth2.Config) *Goog
 	}
 }
 
-// FetchTasks は Google Classroom からユーザーの全アクティブコースの課題一覧を取得する．
-func (s *GoogleClassroomService) FetchTasks(ctx context.Context, userID string) ([]*domain.Task, error) {
+func (s *GoogleClassroomService) ProviderName() string {
+	return domain.SourceGoogleClassroom
+}
+
+func (s *GoogleClassroomService) FetchUserTasks(ctx context.Context, userID string) ([]*domain.SyncedTaskInput, error) {
 	user, err := s.userRepo.FindByID(ctx, userID)
 	if err != nil {
-		return nil, fmt.Errorf("ユーザー情報の取得に失敗した： %w", err)
+		return nil, fmt.Errorf("ユーザー情報の取得に失敗しました: %w", err)
 	}
 	if user == nil || user.GoogleAccessToken == "" {
-		return nil, fmt.Errorf("Google 連携が行われていないか，トークンが存在しない")
+		return nil, fmt.Errorf("Google 連携トークンが存在しません")
 	}
 
+	var expiry time.Time
+	if user.GoogleTokenExpiry != nil {
+		expiry = *user.GoogleTokenExpiry
+	}
 	initialToken := &oauth2.Token{
 		AccessToken:  user.GoogleAccessToken,
 		RefreshToken: user.GoogleRefreshToken,
-		Expiry:       user.GoogleTokenExpiry,
+		Expiry:       expiry,
 		TokenType:    "Bearer",
 	}
 
-	// 自動リフレッシュ機能付きの TokenSource を作成する．
-	// トークンが更新された際にデータベースへ保存するラップ処理を行う．
-	ts := &persistentTokenSource{
-		ctx:      ctx,
-		userID:   userID,
-		userRepo: s.userRepo,
-		oauthCfg: s.oauthCfg,
-		source:   s.oauthCfg.TokenSource(ctx, initialToken),
+	// トークンが実際にリフレッシュされた瞬間のみ DB を 1 回更新するキャッシュ付きラッパー
+	ts := &cachedPersistentTokenSource{
+		ctx:             ctx,
+		userID:          userID,
+		userRepo:        s.userRepo,
+		source:          s.oauthCfg.TokenSource(ctx, initialToken),
+		lastAccessToken: user.GoogleAccessToken,
 	}
 
 	client := oauth2.NewClient(ctx, ts)
 	srv, err := classroom.NewService(ctx, option.WithHTTPClient(client))
 	if err != nil {
-		return nil, fmt.Errorf("Classroom サービスの作成に失敗した： %w", err)
+		return nil, fmt.Errorf("Classroom サービス初期化に失敗しました: %w", err)
 	}
 
-	coursesResp, err := srv.Courses.List().CourseStates("ACTIVE").Context(ctx).Do()
+	coursesResp, err := srv.Courses.List().
+		CourseStates("ACTIVE").
+		Fields("courses(id,name)").
+		Context(ctx).
+		Do()
 	if err != nil {
-		return nil, fmt.Errorf("コース一覧の取得に失敗した： %w", err)
+		return nil, fmt.Errorf("コース一覧の取得に失敗しました: %w", err)
 	}
 
-	var allTasks []*domain.Task
-	var mu sync.Mutex
-	var wg sync.WaitGroup
+	loc, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		loc = time.FixedZone("JST", 9*60*60)
+	}
+
+	var (
+		allTasks []*domain.SyncedTaskInput
+		mu       sync.Mutex
+	)
+
+	// コース単位の並列取得（Google API レート制限対策で同時実行数を制限）
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(5)
 
 	for _, course := range coursesResp.Courses {
-		wg.Add(1)
-		go func(c *classroom.Course) {
-			defer wg.Done()
+		c := course
+		g.Go(func() error {
+			// CourseWork と StudentSubmissions をさらに並列取得
+			var (
+				cwResp  *classroom.ListCourseWorkResponse
+				subResp *classroom.ListStudentSubmissionsResponse
+				cwErr   error
+				subErr  error
+			)
 
-			// 1. 指定コースの課題一覧を取得
-			resp, err := srv.Courses.CourseWork.List(c.Id).Context(ctx).Do()
-			if err != nil {
-				return
+			var subWG sync.WaitGroup
+			subWG.Add(2)
+			go func() {
+				defer subWG.Done()
+				cwResp, cwErr = srv.Courses.CourseWork.List(c.Id).
+					Fields(googleapi.Field("courseWork(id,title,description,alternateLink,dueDate,dueTime)")).
+					Context(gCtx).
+					Do()
+			}()
+			go func() {
+				defer subWG.Done()
+				subResp, subErr = srv.Courses.CourseWork.StudentSubmissions.List(c.Id, "-").
+					Fields(googleapi.Field("studentSubmissions(courseWorkId,state)")).
+					Context(gCtx).
+					Do()
+			}()
+			subWG.Wait()
+
+			if cwErr != nil || cwResp == nil {
+				return nil // 一部コースで取得不可でも他コースは継続
 			}
 
-			// 2. ユーザーの提出状況を一括取得
-			submissionsResp, err := srv.Courses.CourseWork.StudentSubmissions.List(c.Id, "-").Context(ctx).Do()
-			submissionStatus := make(map[string]bool)
-			if err == nil {
-				for _, sub := range submissionsResp.StudentSubmissions {
+			submitted := make(map[string]bool)
+			if subErr == nil && subResp != nil {
+				for _, sub := range subResp.StudentSubmissions {
 					if sub.State == "TURNED_IN" || sub.State == "RETURNED" {
-						submissionStatus[sub.CourseWorkId] = true
+						submitted[sub.CourseWorkId] = true
 					}
 				}
 			}
 
-			var courseTasks []*domain.Task
-			for _, cw := range resp.CourseWork {
-				var deadline time.Time
+			courseTasks := make([]*domain.SyncedTaskInput, 0, len(cwResp.CourseWork))
+			for _, cw := range cwResp.CourseWork {
+				var deadline *time.Time
 				if cw.DueDate != nil {
 					hour, min := 23, 59
 					if cw.DueTime != nil {
 						hour, min = int(cw.DueTime.Hours), int(cw.DueTime.Minutes)
 					}
-					deadlineUTC := time.Date(int(cw.DueDate.Year), time.Month(cw.DueDate.Month), int(cw.DueDate.Day),
-						hour, min, 0, 0, time.UTC)
-
-					loc, err := time.LoadLocation("Asia/Tokyo")
-					if err != nil {
-						loc = time.FixedZone("JST", 9*60*60)
-					}
-					deadline = deadlineUTC.In(loc)
+					dl := time.Date(
+						int(cw.DueDate.Year), time.Month(cw.DueDate.Month), int(cw.DueDate.Day),
+						hour, min, 0, 0, time.UTC,
+					).In(loc)
+					deadline = &dl
 				}
 
-				lmsUpdateTime, _ := time.Parse(time.RFC3339, cw.UpdateTime)
-				loc, err := time.LoadLocation("Asia/Tokyo")
-				if err != nil {
-					loc = time.FixedZone("JST", 9*60*60)
-				}
-				lmsUpdateTime = lmsUpdateTime.In(loc)
-
-				task := &domain.Task{
+				courseTasks = append(courseTasks, &domain.SyncedTaskInput{
+					ExternalID:       cw.Id,
 					Title:            cw.Title,
 					Subject:          c.Name,
-					ExternalID:       cw.Id,
+					Description:      cw.Description,
+					LinkURL:          cw.AlternateLink,
 					Deadline:         deadline,
 					IsLMSDeadlineSet: cw.DueDate != nil,
-					LMSUpdateTime:    lmsUpdateTime,
-					UserProgress: []*domain.TaskUserProgress{
+					Progresses: []*domain.TaskProgress{
 						{
 							UserID:      userID,
-							UserName:    user.Name,
-							IsCompleted: submissionStatus[cw.Id],
-							UpdatedAt:   time.Now(),
+							IsCompleted: submitted[cw.Id],
 						},
 					},
-				}
-				courseTasks = append(courseTasks, task)
+				})
 			}
 
 			mu.Lock()
 			allTasks = append(allTasks, courseTasks...)
 			mu.Unlock()
-		}(course)
+			return nil
+		})
 	}
-	wg.Wait()
 
+	_ = g.Wait()
 	return allTasks, nil
 }
 
-// persistentTokenSource は oauth2.TokenSource をラップし，
-// 新しいトークンが発行された際に自動的にデータベースを更新する構造体である．
-type persistentTokenSource struct {
-	ctx      context.Context
-	userID   string
-	userRepo port.UserRepository
-	oauthCfg *oauth2.Config
-	source   oauth2.TokenSource
+type cachedPersistentTokenSource struct {
+	ctx             context.Context
+	userID          string
+	userRepo        port.UserRepository
+	source          oauth2.TokenSource
+	mu              sync.Mutex
+	lastAccessToken string
 }
 
-func (ts *persistentTokenSource) Token() (*oauth2.Token, error) {
+func (ts *cachedPersistentTokenSource) Token() (*oauth2.Token, error) {
 	token, err := ts.source.Token()
 	if err != nil {
 		return nil, err
 	}
 
-	// 取得したトークンをデータベースの最新状態と比較（簡易的に毎回保存する設計とする）．
-	// 本来は AccessToken の変更を検知して保存するのが効率的だが，
-	// ここでは安全のためリフレッシュの可能性がある場合は常に保存を試みる．
-	user, err := ts.userRepo.FindByID(ts.ctx, ts.userID)
-	if err == nil && user != nil {
-		// トークンが更新されているか，有効期限が DB より先であれば保存する．
-		if user.GoogleAccessToken != token.AccessToken {
-			user.GoogleAccessToken = token.AccessToken
-			if token.RefreshToken != "" {
-				user.GoogleRefreshToken = token.RefreshToken
-			}
-			user.GoogleTokenExpiry = token.Expiry
-			_ = ts.userRepo.Save(ts.ctx, user)
+	ts.mu.Lock()
+	changed := token.AccessToken != "" && token.AccessToken != ts.lastAccessToken
+	if changed {
+		ts.lastAccessToken = token.AccessToken
+	}
+	ts.mu.Unlock()
+
+	if changed {
+		var exp *time.Time
+		if !token.Expiry.IsZero() {
+			t := token.Expiry
+			exp = &t
 		}
+		_ = ts.userRepo.UpdateGoogleToken(ts.ctx, ts.userID, token.AccessToken, token.RefreshToken, exp)
 	}
 
 	return token, nil
-}
-
-// GetProviderName はこのサービスが Google Classroom であることを返す．
-func (s *GoogleClassroomService) GetProviderName() string {
-	return domain.SourceGoogleClassroom
 }

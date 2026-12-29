@@ -2,50 +2,46 @@ package db
 
 import (
 	"context"
-	"database/sql"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/yuma25/uni-steps/domain"
 	"github.com/yuma25/uni-steps/port"
 )
 
 type notificationLogRepository struct {
-	db *sql.DB
+	pool *pgxpool.Pool
 }
 
-// NewNotificationLogRepository は新しいインスタンスを生成する．
-func NewNotificationLogRepository(db *sql.DB) port.NotificationLogRepository {
-	return &notificationLogRepository{
-		db: db,
-	}
+func NewNotificationLogRepository(pool *pgxpool.Pool) port.NotificationLogRepository {
+	return &notificationLogRepository{pool: pool}
 }
 
-// Save は新しい通知ログを保存する．
-func (r *notificationLogRepository) Save(ctx context.Context, log *domain.NotificationLog) error {
-	query := `
-		INSERT INTO notification_logs (id, group_id, user_id, type, message, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6);
+// Create は通知履歴を保存する．dedupe_key が重複した場合は false を返し二重送信を防ぐ．
+func (r *notificationLogRepository) Create(ctx context.Context, log *domain.NotificationLog) (bool, error) {
+	const query = `
+		INSERT INTO notification_logs (group_id, user_id, type, dedupe_key, message)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5)
+		ON CONFLICT (dedupe_key) DO NOTHING;
 	`
-	_, err := r.db.ExecContext(ctx, query,
-		log.ID,
-		log.GroupID,
-		log.UserID,
-		log.Type,
-		log.Message,
-		log.CreatedAt,
-	)
-	return err
+	tag, err := r.pool.Exec(ctx, query, log.GroupID, log.UserID, log.Type, log.DedupeKey, log.Message)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
-// FindByGroupID は指定された部屋の過去の通知ログを新しい順に取得する．
 func (r *notificationLogRepository) FindByGroupID(ctx context.Context, groupID string, limit int) ([]*domain.NotificationLog, error) {
-	query := `
-		SELECT id, group_id, user_id, type, message, created_at
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	const query = `
+		SELECT id::text, group_id::text, user_id::text, type, dedupe_key, message, created_at
 		FROM notification_logs
-		WHERE group_id = $1
+		WHERE group_id = $1::uuid
 		ORDER BY created_at DESC
 		LIMIT $2;
 	`
-	rows, err := r.db.QueryContext(ctx, query, groupID, limit)
+	rows, err := r.pool.Query(ctx, query, groupID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -54,23 +50,10 @@ func (r *notificationLogRepository) FindByGroupID(ctx context.Context, groupID s
 	var logs []*domain.NotificationLog
 	for rows.Next() {
 		var l domain.NotificationLog
-		var createdAt sql.NullTime
-
-		if err := rows.Scan(
-			&l.ID,
-			&l.GroupID,
-			&l.UserID,
-			&l.Type,
-			&l.Message,
-			&createdAt,
-		); err != nil {
+		if err := rows.Scan(&l.ID, &l.GroupID, &l.UserID, &l.Type, &l.DedupeKey, &l.Message, &l.CreatedAt); err != nil {
 			return nil, err
-		}
-		if createdAt.Valid {
-			l.CreatedAt = createdAt.Time
 		}
 		logs = append(logs, &l)
 	}
-
 	return logs, rows.Err()
 }

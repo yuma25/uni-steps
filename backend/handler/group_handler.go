@@ -1,174 +1,157 @@
 package handler
 
 import (
-	"log"
 	"net/http"
+	"strconv"
 
 	"github.com/labstack/echo/v4"
+	"github.com/yuma25/uni-steps/domain"
 	"github.com/yuma25/uni-steps/usecase"
 )
 
-// GroupHandler はグループ管理に関する HTTP リクエストを受け付ける窓口である．
+// GroupHandler はグループ管理エンドポイントを担当する．
 type GroupHandler struct {
-	groupUsecase *usecase.GroupUsecase // グループ管理のビジネスロジックを保持する．
+	groupUC *usecase.GroupUsecase
 }
 
-// NewGroupHandler はハンドラーを初期化し，ルーティングを登録する．
-func NewGroupHandler(e *echo.Echo, gu *usecase.GroupUsecase) {
-	h := &GroupHandler{
-		groupUsecase: gu,
-	}
-	e.POST("/api/groups", h.CreateGroup)
-	e.GET("/api/groups/:groupId", h.GetGroup)
-	e.POST("/api/groups/join", h.JoinGroupByInviteCode)
-	e.GET("/api/users/:userId/groups", h.ListUserGroups)
-	e.PATCH("/api/groups/:groupId/settings", h.UpdateGroupSettings)
-	e.PUT("/api/groups/:groupId/owner", h.TransferOwnership)
-	e.DELETE("/api/groups/:groupId", h.DeleteGroup)
-	e.DELETE("/api/groups/:groupId/users/:userId", h.LeaveGroup)
-	e.GET("/api/groups/:groupId/notifications", h.GetNotificationLogs)
+func NewGroupHandler(e *echo.Echo, groupUC *usecase.GroupUsecase, authMW echo.MiddlewareFunc) {
+	h := &GroupHandler{groupUC: groupUC}
+
+	g := e.Group("/api/groups", authMW)
+	g.GET("", h.ListMyGroups)
+	g.POST("", h.CreateGroup)
+	g.POST("/join", h.JoinGroup)
+	g.GET("/:groupId", h.GetGroup)
+	g.PATCH("/:groupId/settings", h.UpdateSettings)
+	g.PUT("/:groupId/owner", h.TransferOwnership)
+	g.DELETE("/:groupId/members/me", h.LeaveGroup)
+	g.DELETE("/:groupId", h.DeleteGroup)
+	g.GET("/:groupId/notifications", h.GetNotificationLogs)
 }
 
-// GetGroup は指定されたIDのグループ情報を返す．
-func (h *GroupHandler) GetGroup(c echo.Context) error {
-	groupID := c.Param("groupId")
-	group, err := h.groupUsecase.GetGroup(c.Request().Context(), groupID)
+func (h *GroupHandler) ListMyGroups(c echo.Context) error {
+	userID := GetUserID(c)
+	groups, err := h.groupUC.ListUserGroups(c.Request().Context(), userID)
 	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return err
 	}
-	if group == nil {
-		return c.JSON(http.StatusNotFound, map[string]string{"error": "グループが見つからない"})
-	}
-	return c.JSON(http.StatusOK, ToGroupResponse(group))
+	return c.JSON(http.StatusOK, ToGroupResponses(groups, userID))
 }
 
-// TransferOwnership はオーナー権限の譲渡リクエストを処理する．
-func (h *GroupHandler) TransferOwnership(c echo.Context) error {
-	groupID := c.Param("groupId")
-	var req struct {
-		CurrentOwnerID string `json:"current_owner_id"`
-		NewOwnerID     string `json:"new_owner_id"`
-	}
-	if err := c.Bind(&req); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "リクエスト形式が不正である"})
-	}
-
-	err := h.groupUsecase.TransferOwnership(c.Request().Context(), groupID, req.CurrentOwnerID, req.NewOwnerID)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-
-	return c.JSON(http.StatusOK, map[string]string{"message": "オーナー権限を譲渡した"})
-}
-
-// DeleteGroup は部屋の削除リクエストを処理する．
-func (h *GroupHandler) DeleteGroup(c echo.Context) error {
-	groupID := c.Param("groupId")
-	userID := c.QueryParam("user_id") // オーナー確認用
-
-	err := h.groupUsecase.DeleteGroup(c.Request().Context(), groupID, userID)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-
-	return c.JSON(http.StatusOK, map[string]string{"message": "部屋を完全に削除した"})
-}
-
-// LeaveGroup はユーザーの部屋退出リクエストを処理する．
-func (h *GroupHandler) LeaveGroup(c echo.Context) error {
-	groupID := c.Param("groupId")
-	userID := c.Param("userId")
-
-	err := h.groupUsecase.LeaveGroup(c.Request().Context(), groupID, userID)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-
-	return c.JSON(http.StatusOK, map[string]string{"message": "部屋を退出した"})
-}
-
-// GetNotificationLogs はグループの通知履歴を取得する．
-func (h *GroupHandler) GetNotificationLogs(c echo.Context) error {
-	groupID := c.Param("groupId")
-	limit := 50 // デフォルトで直近50件を取得
-
-	logs, err := h.groupUsecase.GetNotificationLogs(c.Request().Context(), groupID, limit)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-
-	return c.JSON(http.StatusOK, ToNotificationLogResponses(logs))
-}
-
-// UpdateGroupSettings は部屋の設定（リマインド間隔など）を更新する．
-func (h *GroupHandler) UpdateGroupSettings(c echo.Context) error {
-	groupID := c.Param("groupId")
-	var req struct {
-		Name               string `json:"name"`
-		RemindIntervals    []int  `json:"remind_intervals"`
-		AICharacter        string `json:"ai_character"`
-		UserID             string `json:"user_id"`
-		LineChannelToken   string `json:"line_channel_token"`
-		LineGroupID        string `json:"line_group_id"`
-		SummaryMorningTime string `json:"summary_morning_time"`
-		SummaryEveningTime string `json:"summary_evening_time"`
-	}
-	if err := c.Bind(&req); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "リクエスト形式が不正である"})
-	}
-
-	log.Printf("[DEBUG] UpdateGroupSettings: GroupID=%s, Name=%s, Intervals=%v\n", groupID, req.Name, req.RemindIntervals)
-
-	err := h.groupUsecase.UpdateSettings(c.Request().Context(), groupID, req.UserID, req.Name, req.RemindIntervals, req.AICharacter, req.LineChannelToken, req.LineGroupID, req.SummaryMorningTime, req.SummaryEveningTime)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-
-	return c.JSON(http.StatusOK, map[string]string{"message": "設定を更新した"})
-}
-
-// CreateGroup は新しいグループの作成を受け付ける．
 func (h *GroupHandler) CreateGroup(c echo.Context) error {
 	var req struct {
-		Name    string `json:"name"`
-		OwnerID string `json:"owner_id"`
+		Name string `json:"name"`
 	}
 	if err := c.Bind(&req); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "リクエスト形式が不正である"})
+		return domain.NewBadRequest("リクエスト形式が不正です")
 	}
 
-	group, err := h.groupUsecase.CreateGroup(c.Request().Context(), req.Name, req.OwnerID)
+	userID := GetUserID(c)
+	group, err := h.groupUC.CreateGroup(c.Request().Context(), userID, req.Name)
 	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return err
 	}
-
-	return c.JSON(http.StatusCreated, ToGroupResponse(group))
+	return c.JSON(http.StatusCreated, ToGroupResponse(group, userID))
 }
 
-// JoinGroupByInviteCode は招待コードを用いて部屋に参加する．
-func (h *GroupHandler) JoinGroupByInviteCode(c echo.Context) error {
+func (h *GroupHandler) JoinGroup(c echo.Context) error {
 	var req struct {
 		InviteCode string `json:"invite_code"`
-		UserID     string `json:"user_id"`
 	}
 	if err := c.Bind(&req); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "リクエスト形式が不正である"})
+		return domain.NewBadRequest("リクエスト形式が不正です")
 	}
 
-	group, err := h.groupUsecase.JoinGroupByInviteCode(c.Request().Context(), req.InviteCode, req.UserID)
+	userID := GetUserID(c)
+	group, err := h.groupUC.JoinByInviteCode(c.Request().Context(), userID, req.InviteCode)
 	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return err
 	}
-
-	return c.JSON(http.StatusOK, ToGroupResponse(group))
+	return c.JSON(http.StatusOK, ToGroupResponse(group, userID))
 }
 
-// ListUserGroups はユーザーが所属するグループ一覧を返す．
-func (h *GroupHandler) ListUserGroups(c echo.Context) error {
-	userId := c.Param("userId")
-	groups, err := h.groupUsecase.ListUserGroups(c.Request().Context(), userId)
+func (h *GroupHandler) GetGroup(c echo.Context) error {
+	userID := GetUserID(c)
+	group, err := h.groupUC.GetGroup(c.Request().Context(), c.Param("groupId"), userID)
 	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return err
 	}
-	return c.JSON(http.StatusOK, ToGroupResponses(groups))
+	return c.JSON(http.StatusOK, ToGroupResponse(group, userID))
+}
+
+func (h *GroupHandler) UpdateSettings(c echo.Context) error {
+	var req struct {
+		Name                    string  `json:"name"`
+		RemindIntervals         []int   `json:"remind_intervals"`
+		AICharacter             string  `json:"ai_character"`
+		LineChannelToken        string  `json:"line_channel_token"`
+		LineGroupID             string  `json:"line_group_id"`
+		SharedDriveURL          *string `json:"shared_drive_url"`
+		TestNotificationMessage *string `json:"test_notification_message"`
+		SummaryMorningTime      string  `json:"summary_morning_time"`
+		SummaryEveningTime      string  `json:"summary_evening_time"`
+	}
+	if err := c.Bind(&req); err != nil {
+		return domain.NewBadRequest("リクエスト形式が不正です")
+	}
+
+	userID := GetUserID(c)
+	updated, err := h.groupUC.UpdateSettings(c.Request().Context(), c.Param("groupId"), userID, usecase.GroupSettingsInput{
+		Name:                    req.Name,
+		RemindIntervals:         req.RemindIntervals,
+		AICharacter:             req.AICharacter,
+		LineChannelToken:        req.LineChannelToken,
+		LineGroupID:             req.LineGroupID,
+		SharedDriveURL:          req.SharedDriveURL,
+		TestNotificationMessage: req.TestNotificationMessage,
+		SummaryMorningTime:      req.SummaryMorningTime,
+		SummaryEveningTime:      req.SummaryEveningTime,
+	})
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, ToGroupResponse(updated, userID))
+}
+
+func (h *GroupHandler) TransferOwnership(c echo.Context) error {
+	var req struct {
+		NewOwnerID string `json:"new_owner_id"`
+	}
+	if err := c.Bind(&req); err != nil || req.NewOwnerID == "" {
+		return domain.NewBadRequest("new_owner_id は必須です")
+	}
+
+	if err := h.groupUC.TransferOwnership(c.Request().Context(), c.Param("groupId"), GetUserID(c), req.NewOwnerID); err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, map[string]string{"message": "オーナー権限を譲渡しました"})
+}
+
+func (h *GroupHandler) LeaveGroup(c echo.Context) error {
+	if err := h.groupUC.LeaveGroup(c.Request().Context(), c.Param("groupId"), GetUserID(c)); err != nil {
+		return err
+	}
+	return c.NoContent(http.StatusNoContent)
+}
+
+func (h *GroupHandler) DeleteGroup(c echo.Context) error {
+	if err := h.groupUC.DeleteGroup(c.Request().Context(), c.Param("groupId"), GetUserID(c)); err != nil {
+		return err
+	}
+	return c.NoContent(http.StatusNoContent)
+}
+
+func (h *GroupHandler) GetNotificationLogs(c echo.Context) error {
+	limit := 50
+	if raw := c.QueryParam("limit"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+
+	logs, err := h.groupUC.GetNotificationLogs(c.Request().Context(), c.Param("groupId"), GetUserID(c), limit)
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, ToNotificationLogResponses(logs))
 }

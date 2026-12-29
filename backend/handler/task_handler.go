@@ -2,127 +2,143 @@ package handler
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/labstack/echo/v4"
+	"github.com/yuma25/uni-steps/domain"
 	"github.com/yuma25/uni-steps/usecase"
 )
 
-// TaskHandler は Echo を使った HTTP リクエストの窓口である．
+// TaskHandler は課題 CRUD および Google Classroom 並列同期エンドポイントを担当する．
 type TaskHandler struct {
-	taskUsecase *usecase.TaskUsecase // 課題管理のビジネスロジックを保持する．
-	syncUsecase *usecase.SyncUsecase // 外部 LMS との同期ロジックを保持する．
+	taskUC *usecase.TaskUsecase
+	syncUC *usecase.SyncUsecase
 }
 
-// NewTaskHandler はハンドラーを初期化し，ルーティングを登録する．
-func NewTaskHandler(e *echo.Echo, tu *usecase.TaskUsecase, su *usecase.SyncUsecase) {
+func NewTaskHandler(e *echo.Echo, taskUC *usecase.TaskUsecase, syncUC *usecase.SyncUsecase, authMW echo.MiddlewareFunc) {
 	h := &TaskHandler{
-		taskUsecase: tu,
-		syncUsecase: su,
+		taskUC: taskUC,
+		syncUC: syncUC,
 	}
-	e.GET("/api/groups/:id/tasks", h.ListTasks)
-	e.POST("/api/tasks/manual", h.CreateManualTask)
-	e.POST("/api/tasks/sync", h.SyncTasks)
-	e.PATCH("/api/tasks/:id/toggle-completion", h.ToggleTaskCompletion)
-	e.PUT("/api/tasks/:id", h.UpdateTask)
-	e.DELETE("/api/tasks/:id", h.DeleteTask)
+
+	e.GET("/api/groups/:groupId/tasks", h.ListTasks, authMW)
+	e.POST("/api/groups/:groupId/tasks", h.CreateManualTask, authMW)
+	e.POST("/api/groups/:groupId/tasks/sync", h.SyncGroupTasks, authMW)
+	e.PUT("/api/tasks/:taskId", h.UpdateTask, authMW)
+	e.PATCH("/api/tasks/:taskId/progress/toggle", h.ToggleProgress, authMW)
+	e.DELETE("/api/tasks/:taskId", h.DeleteTask, authMW)
 }
 
-// DeleteTask は課題を削除する．
-func (h *TaskHandler) DeleteTask(c echo.Context) error {
-	taskID := c.Param("id")
-	userID := c.QueryParam("user_id")
-
-	err := h.taskUsecase.DeleteTask(c.Request().Context(), taskID, userID)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-	return c.JSON(http.StatusOK, map[string]string{"message": "課題を削除した"})
-}
-
-// UpdateTask は課題の情報を更新する．
-func (h *TaskHandler) UpdateTask(c echo.Context) error {
-	taskID := c.Param("id")
-	userID := c.QueryParam("user_id")
-	req := new(TaskRequest)
-	if err := c.Bind(req); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "リクエスト形式が不正である"})
-	}
-
-	updatedTask, err := h.taskUsecase.UpdateTask(c.Request().Context(), taskID, req.ToDomain(), userID)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-	if updatedTask == nil {
-		return c.JSON(http.StatusOK, map[string]string{"message": "担当者がいなくなったため，課題を自動削除した"})
-	}
-	return c.JSON(http.StatusOK, ToTaskResponse(updatedTask))
-}
-
-// ToggleTaskCompletion はユーザーが手動で課題の完了状態を切り替える．
-func (h *TaskHandler) ToggleTaskCompletion(c echo.Context) error {
-	taskID := c.Param("id")
-	var req struct {
-		UserID string `json:"user_id"`
-	}
-	if err := c.Bind(&req); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "リクエスト形式が不正である"})
-	}
-
-	err := h.taskUsecase.ToggleUserCompletion(c.Request().Context(), taskID, req.UserID)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-	return c.JSON(http.StatusOK, map[string]string{"message": "完了状態を更新した"})
-}
-
-// ListTasks はグループ内の課題一覧を返す．
 func (h *TaskHandler) ListTasks(c echo.Context) error {
-	groupID := c.Param("id")
-	tasks, err := h.taskUsecase.ListGroupTasks(c.Request().Context(), groupID)
+	var from, to *time.Time
+	if raw := c.QueryParam("from"); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return domain.NewBadRequest("from は RFC3339 形式で指定してください")
+		}
+		from = &t
+	}
+	if raw := c.QueryParam("to"); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return domain.NewBadRequest("to は RFC3339 形式で指定してください")
+		}
+		to = &t
+	}
+
+	tasks, err := h.taskUC.ListTasks(c.Request().Context(), c.Param("groupId"), GetUserID(c), from, to)
 	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return err
 	}
 	return c.JSON(http.StatusOK, ToTaskResponses(tasks))
 }
 
-// CreateManualTask は UI からの直接入力を受け付ける．
 func (h *TaskHandler) CreateManualTask(c echo.Context) error {
-	req := new(TaskRequest)
-	if err := c.Bind(req); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "リクエスト形式が不正である"})
-	}
-
-	createdTask, err := h.taskUsecase.RegisterManualTask(c.Request().Context(), req.ToDomain())
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-
-	return c.JSON(http.StatusCreated, ToTaskResponse(createdTask))
-}
-
-// SyncTasks は外部 LMS（Google Classroom等）から課題を同期するリクエストを受け付ける．
-func (h *TaskHandler) SyncTasks(c echo.Context) error {
-	// リクエストボディの構造体定義
 	var req struct {
-		UserID  string `json:"user_id"`  // 同期を実行するユーザーの ID である（認証トークン取得用）．
-		GroupID string `json:"group_id"` // 同期対象のグループ（コース）IDである．
+		Title       string     `json:"title"`
+		Subject     string     `json:"subject"`
+		Description string     `json:"description"`
+		LinkURL     string     `json:"link_url"`
+		Deadline    *time.Time `json:"deadline"`
+		AssigneeIDs []string   `json:"assignee_ids"`
 	}
 	if err := c.Bind(&req); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "リクエスト形式が不正である"})
+		return domain.NewBadRequest("リクエスト形式が不正です")
 	}
 
-	if req.UserID == "" || req.GroupID == "" {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "user_id と group_id は必須である"})
-	}
-
-	syncedTasks, err := h.syncUsecase.SyncTasks(c.Request().Context(), req.UserID, req.GroupID)
-	if err != nil {
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
-	}
-
-	// 同期されたタスクのリストを返す．
-	return c.JSON(http.StatusOK, map[string]interface{}{
-		"message": "同期完了",
-		"tasks":   ToTaskResponses(syncedTasks),
+	task, err := h.taskUC.CreateManualTask(c.Request().Context(), c.Param("groupId"), GetUserID(c), usecase.CreateTaskInput{
+		Title:       req.Title,
+		Subject:     req.Subject,
+		Description: req.Description,
+		LinkURL:     req.LinkURL,
+		Deadline:    req.Deadline,
+		AssigneeIDs: req.AssigneeIDs,
 	})
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusCreated, ToTaskResponse(task))
+}
+
+func (h *TaskHandler) SyncGroupTasks(c echo.Context) error {
+	result, err := h.syncUC.SyncGroup(c.Request().Context(), c.Param("groupId"), GetUserID(c))
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, map[string]any{
+		"synced_task_count": result.SyncedTaskCount,
+		"synced_members":    result.SyncedMembers,
+		"failed_members":    result.FailedMembers,
+		"tasks":             ToTaskResponses(result.Tasks),
+	})
+}
+
+func (h *TaskHandler) UpdateTask(c echo.Context) error {
+	var req struct {
+		Title       string     `json:"title"`
+		Subject     string     `json:"subject"`
+		Description string     `json:"description"`
+		LinkURL     string     `json:"link_url"`
+		Deadline    *time.Time `json:"deadline"`
+		AssigneeIDs []string   `json:"assignee_ids"`
+	}
+	if err := c.Bind(&req); err != nil {
+		return domain.NewBadRequest("リクエスト形式が不正です")
+	}
+
+	updated, err := h.taskUC.UpdateTask(c.Request().Context(), c.Param("taskId"), GetUserID(c), usecase.UpdateTaskInput{
+		Title:       req.Title,
+		Subject:     req.Subject,
+		Description: req.Description,
+		LinkURL:     req.LinkURL,
+		Deadline:    req.Deadline,
+		AssigneeIDs: req.AssigneeIDs,
+	})
+	if err != nil {
+		return err
+	}
+	if updated == nil {
+		return c.JSON(http.StatusOK, map[string]any{
+			"deleted": true,
+			"message": "担当者が 0 人になったため課題を自動削除しました",
+		})
+	}
+	return c.JSON(http.StatusOK, ToTaskResponse(updated))
+}
+
+func (h *TaskHandler) ToggleProgress(c echo.Context) error {
+	isCompleted, err := h.taskUC.ToggleProgress(c.Request().Context(), c.Param("taskId"), GetUserID(c))
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, map[string]any{
+		"is_completed": isCompleted,
+	})
+}
+
+func (h *TaskHandler) DeleteTask(c echo.Context) error {
+	if err := h.taskUC.DeleteTask(c.Request().Context(), c.Param("taskId"), GetUserID(c)); err != nil {
+		return err
+	}
+	return c.NoContent(http.StatusNoContent)
 }

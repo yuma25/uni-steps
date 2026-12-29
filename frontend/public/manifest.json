@@ -1,21 +1,9 @@
 {
   "name": "Uni-Steps",
   "short_name": "Uni-Steps",
-  "description": "学生向け課題リマインド・起床見守りアプリ",
+  "description": "課題カレンダー・リマインド管理",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#ffffff",
-  "theme_color": "#4f46e5",
-  "icons": [
-    {
-      "src": "/favicon.png",
-      "sizes": "192x192",
-      "type": "image/png"
-    },
-    {
-      "src": "/favicon.png",
-      "sizes": "512x512",
-      "type": "image/png"
-    }
-  ]
+  "background_color": "#fafafa",
+  "theme_color": "#18181b"
 }

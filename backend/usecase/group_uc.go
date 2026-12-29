@@ -2,240 +2,248 @@ package usecase
 
 import (
 	"context"
-	"fmt"
+	"crypto/rand"
+	"encoding/hex"
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/yuma25/uni-steps/domain"
 	"github.com/yuma25/uni-steps/port"
 )
 
-// GroupUsecase はグループ（部屋）の作成や参加に関するビジネスロジックを担当する構造体．
-type GroupUsecase struct {
-	groupRepo port.GroupRepository           // グループデータの永続化を担うリポジトリ．
-	userRepo  port.UserRepository            // ユーザー情報を確認するためのリポジトリ．
-	logRepo   port.NotificationLogRepository // 通知履歴を取得するためのリポジトリ．
-	summaryUC *SummaryUsecase                // 定期サマリーのタイマー予約を管理するユースケース．
+// GroupSettingsInput はグループ設定更新の入力 DTO である．
+type GroupSettingsInput struct {
+	Name                    string
+	RemindIntervals         []int
+	AICharacter             string
+	LineChannelToken        string // 空文字の場合は既存値を維持（明示的クリアが必要な場合は別途対応）
+	LineGroupID             string
+	SharedDriveURL          *string // nil なら既存値維持，空文字でクリア，URL で更新
+	TestNotificationMessage *string // nil なら既存値維持，空文字で自動生成に戻す
+	SummaryMorningTime      string
+	SummaryEveningTime      string
 }
 
-// NewGroupUsecase は GroupUsecase の新しいインスタンスを生成する．
-func NewGroupUsecase(gr port.GroupRepository, ur port.UserRepository, lr port.NotificationLogRepository, su *SummaryUsecase) *GroupUsecase {
+// GroupUsecase はグループ管理とメンバー権限に関するビジネスロジックを担当する．
+type GroupUsecase struct {
+	groupRepo port.GroupRepository
+	logRepo   port.NotificationLogRepository
+}
+
+func NewGroupUsecase(gr port.GroupRepository, lr port.NotificationLogRepository) *GroupUsecase {
 	return &GroupUsecase{
 		groupRepo: gr,
-		userRepo:  ur,
 		logRepo:   lr,
-		summaryUC: su,
 	}
 }
 
-// CreateGroup は新しいグループを作成し，作成者をオーナーとして登録する．
-func (uc *GroupUsecase) CreateGroup(ctx context.Context, name string, ownerID string) (*domain.Group, error) {
-	// オーナーとなるユーザーが存在するか確認する．
-	user, err := uc.userRepo.FindByID(ctx, ownerID)
-	if err != nil {
-		return nil, fmt.Errorf("オーナー情報の取得に失敗した： %w", err)
-	}
-	if user == nil {
-		return nil, fmt.Errorf("オーナーとなるユーザーが見つからない")
+func (uc *GroupUsecase) CreateGroup(ctx context.Context, ownerID, name string) (*domain.Group, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, domain.NewBadRequest("グループ名を入力してください")
 	}
 
-	// 新しいグループ構造体を作成する．
-	inviteCode := uuid.New().String()[:8]
+	inviteCode, err := generateInviteCode()
+	if err != nil {
+		return nil, err
+	}
 
 	group := &domain.Group{
-		ID:                 uuid.New().String(),
 		Name:               name,
-		OwnerID:            ownerID,
 		InviteCode:         inviteCode,
 		RemindIntervals:    []int{1440, 180, 60},
 		AICharacter:        domain.AICharacterDefault,
-		SummaryMorningTime: "06:00",
+		SummaryMorningTime: "07:00",
 		SummaryEveningTime: "22:00",
-		Users:              []*domain.User{},
 	}
 
-	// まずデータベースに「部屋」だけを保存する．
-	if err := uc.groupRepo.Save(ctx, group); err != nil {
-		return nil, fmt.Errorf("グループの保存に失敗した： %w", err)
-	}
-
-	// 保存された部屋に対して，オーナーを所属させる．
-	if err := uc.groupRepo.AddUserToGroup(ctx, group.ID, user.ID); err != nil {
-		return nil, fmt.Errorf("メンバーの紐付けに失敗した： %w", err)
-	}
-
-	// ④ 副作用の実行: DB保存が成功した後にだけ、外部連携を行う（定期サマリータイマーを予約）
-	if uc.summaryUC != nil {
-		uc.summaryUC.ScheduleGroupSummary(ctx, group)
-	}
-
-	return group, nil
+	return uc.groupRepo.CreateWithOwner(ctx, group, ownerID)
 }
 
-// JoinGroupByInviteCode は招待コードを用いて既存のグループに参加する．
-func (uc *GroupUsecase) JoinGroupByInviteCode(ctx context.Context, code string, userID string) (*domain.Group, error) {
-	// 招待コードに該当するグループを探す．
-	group, err := uc.groupRepo.FindByInviteCode(ctx, code)
+func (uc *GroupUsecase) JoinByInviteCode(ctx context.Context, userID, inviteCode string) (*domain.Group, error) {
+	inviteCode = strings.TrimSpace(inviteCode)
+	if inviteCode == "" {
+		return nil, domain.NewBadRequest("招待コードを入力してください")
+	}
+
+	group, err := uc.groupRepo.FindByInviteCode(ctx, inviteCode)
 	if err != nil {
-		return nil, fmt.Errorf("招待コードの検証に失敗した： %w", err)
+		return nil, err
 	}
 	if group == nil {
-		return nil, fmt.Errorf("無効な招待コードである")
+		return nil, domain.NewNotFound("無効な招待コードです")
 	}
 
-	// 参加するユーザーが存在するか確認する．
-	user, err := uc.userRepo.FindByID(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("ユーザー情報の取得に失敗した： %w", err)
-	}
-	if user == nil {
-		return nil, fmt.Errorf("ユーザーが見つからない")
+	if err := uc.groupRepo.AddMember(ctx, group.ID, userID, domain.RoleMember); err != nil {
+		return nil, err
 	}
 
-	// 既に参加していないか確認する．
-	for _, u := range group.Users {
-		if u.ID == userID {
-			return group, nil // 既に参加済みの場合はそのまま成功とする
-		}
-	}
-
-	// ユーザーをグループに追加して保存する．
-	if err := uc.groupRepo.AddUserToGroup(ctx, group.ID, user.ID); err != nil {
-		return nil, fmt.Errorf("グループへの参加に失敗した： %w", err)
-	}
-
-	return group, nil
+	return uc.groupRepo.FindByID(ctx, group.ID)
 }
 
-// ListUserGroups は指定されたユーザーが所属しているグループの一覧を取得する．
 func (uc *GroupUsecase) ListUserGroups(ctx context.Context, userID string) ([]*domain.Group, error) {
-	groups, err := uc.groupRepo.FindByUserID(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("所属グループ一覧の取得に失敗した： %w", err)
-	}
-	return groups, nil
+	return uc.groupRepo.FindByUserID(ctx, userID)
 }
 
-// GetGroup は指定されたIDのグループ詳細を取得する．
-func (uc *GroupUsecase) GetGroup(ctx context.Context, groupID string) (*domain.Group, error) {
+func (uc *GroupUsecase) GetGroup(ctx context.Context, groupID, userID string) (*domain.Group, error) {
+	if err := uc.requireMember(ctx, groupID, userID); err != nil {
+		return nil, err
+	}
 	group, err := uc.groupRepo.FindByID(ctx, groupID)
 	if err != nil {
-		return nil, fmt.Errorf("グループ情報の取得に失敗した： %w", err)
+		return nil, err
+	}
+	if group == nil {
+		return nil, domain.NewNotFound("グループが見つかりません")
 	}
 	return group, nil
 }
 
-// UpdateSettings は部屋の設定を更新する．オーナーのみ許可する．
-func (uc *GroupUsecase) UpdateSettings(ctx context.Context, groupID string, userID string, name string, intervals []int, aiCharacter string, lineToken string, lineGroupID string, morningTime string, eveningTime string) error {
+func (uc *GroupUsecase) UpdateSettings(ctx context.Context, groupID, userID string, input GroupSettingsInput) (*domain.Group, error) {
+	if err := uc.requireOwner(ctx, groupID, userID); err != nil {
+		return nil, err
+	}
+
 	group, err := uc.groupRepo.FindByID(ctx, groupID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if group == nil {
-		return fmt.Errorf("グループが見つからない")
+		return nil, domain.NewNotFound("グループが見つかりません")
 	}
 
-	if group.OwnerID != userID {
-		return fmt.Errorf("この部屋の設定を変更する権限がない")
-	}
-
-	name = strings.TrimSpace(name)
-	if name != "" {
+	if name := strings.TrimSpace(input.Name); name != "" {
 		group.Name = name
 	}
-	if len(intervals) == 0 {
-		intervals = []int{1440, 60}
+	if len(input.RemindIntervals) > 0 {
+		group.RemindIntervals = input.RemindIntervals
 	}
-	group.RemindIntervals = intervals
-	group.AICharacter = aiCharacter
-	group.LineChannelToken = strings.TrimSpace(lineToken)
-	group.LineGroupID = strings.TrimSpace(lineGroupID)
-	group.SummaryMorningTime = strings.TrimSpace(morningTime)
-	group.SummaryEveningTime = strings.TrimSpace(eveningTime)
-
-	// ③ データベースへ保存
-	if err := uc.groupRepo.Save(ctx, group); err != nil {
-		return err
+	if input.AICharacter != "" {
+		if !domain.IsValidAICharacter(input.AICharacter) {
+			return nil, domain.NewBadRequest("不正な AI キャラクター設定です")
+		}
+		group.AICharacter = input.AICharacter
 	}
-
-	// ④ 副作用の実行: DB保存が成功した後にだけ、外部連携を行う（タイマーを破棄して再予約）
-	if uc.summaryUC != nil {
-		uc.summaryUC.CancelGroupSummary(ctx, group.ID)
-		uc.summaryUC.ScheduleGroupSummary(ctx, group)
+	// LINE トークンは入力がある場合のみ上書き（フロントは既存トークン本体を持たないため）
+	if token := strings.TrimSpace(input.LineChannelToken); token != "" {
+		group.LineChannelToken = token
 	}
+	if lineGroupID := strings.TrimSpace(input.LineGroupID); lineGroupID != "" {
+		group.LineGroupID = lineGroupID
+	}
+	if input.SharedDriveURL != nil {
+		driveURL := strings.TrimSpace(*input.SharedDriveURL)
+		if driveURL != "" && !strings.HasPrefix(driveURL, "http://") && !strings.HasPrefix(driveURL, "https://") {
+			return nil, domain.NewBadRequest("共有ドライブ URL は http:// または https:// で始まる形式で入力してください")
+		}
+		group.SharedDriveURL = driveURL
+	}
+	if input.TestNotificationMessage != nil {
+		group.TestNotificationMessage = strings.TrimSpace(*input.TestNotificationMessage)
+	}
+	group.SummaryMorningTime = strings.TrimSpace(input.SummaryMorningTime)
+	group.SummaryEveningTime = strings.TrimSpace(input.SummaryEveningTime)
 
-	return nil
+	if err := uc.groupRepo.UpdateSettings(ctx, group); err != nil {
+		return nil, err
+	}
+	return uc.groupRepo.FindByID(ctx, groupID)
 }
 
-// LeaveGroup はユーザーを部屋から退出させる．
-func (uc *GroupUsecase) LeaveGroup(ctx context.Context, groupID string, userID string) error {
-	// 部屋が存在するか確認する．
+func (uc *GroupUsecase) TransferOwnership(ctx context.Context, groupID, currentOwnerID, newOwnerID string) error {
+	if err := uc.requireOwner(ctx, groupID, currentOwnerID); err != nil {
+		return err
+	}
+	if currentOwnerID == newOwnerID {
+		return domain.NewBadRequest("すでにオーナーです")
+	}
+
+	targetRole, err := uc.groupRepo.GetMemberRole(ctx, groupID, newOwnerID)
+	if err != nil {
+		return err
+	}
+	if targetRole == "" {
+		return domain.NewBadRequest("譲渡先はグループのメンバーである必要があります")
+	}
+
+	return uc.groupRepo.TransferOwnership(ctx, groupID, currentOwnerID, newOwnerID)
+}
+
+func (uc *GroupUsecase) LeaveGroup(ctx context.Context, groupID, userID string) error {
+	role, err := uc.groupRepo.GetMemberRole(ctx, groupID, userID)
+	if err != nil {
+		return err
+	}
+	if role == "" {
+		return domain.NewForbidden("このグループに所属していません")
+	}
+
 	group, err := uc.groupRepo.FindByID(ctx, groupID)
 	if err != nil {
 		return err
 	}
 	if group == nil {
-		return fmt.Errorf("グループが見つからない")
+		return domain.NewNotFound("グループが見つかりません")
 	}
 
-	// オーナーが退出する場合は，事前に権譲譲が必要であることを伝える．
-	if group.OwnerID == userID && len(group.Users) > 1 {
-		return fmt.Errorf("オーナーは退出前に次のオーナーを指名する必要がある")
-	}
-
-	// リポジトリ経由で紐付けを削除する．
-	return uc.groupRepo.RemoveUser(ctx, groupID, userID)
-}
-
-// TransferOwnership は部屋のオーナー権限を別のユーザーに譲渡する．
-func (uc *GroupUsecase) TransferOwnership(ctx context.Context, groupID string, currentOwnerID string, newOwnerID string) error {
-	group, err := uc.groupRepo.FindByID(ctx, groupID)
-	if err != nil {
-		return err
-	}
-	if group == nil {
-		return fmt.Errorf("グループが見つからない")
-	}
-
-	// 現在のオーナーであるか確認する．
-	if group.OwnerID != currentOwnerID {
-		return fmt.Errorf("オーナー権限の譲渡は現在のオーナーのみ可能である")
-	}
-
-	// 新しいオーナーがグループに所属しているか確認する．
-	found := false
-	for _, u := range group.Users {
-		if u.ID == newOwnerID {
-			found = true
-			break
+	if role == domain.RoleOwner {
+		ownerCount := 0
+		for _, m := range group.Members {
+			if m.Role == domain.RoleOwner {
+				ownerCount++
+			}
+		}
+		if ownerCount <= 1 && len(group.Members) > 1 {
+			return domain.NewConflict("オーナーが退出する前に，他のメンバーへオーナー権限を譲渡してください")
+		}
+		if len(group.Members) <= 1 {
+			// 最後の 1 人が退出する場合はグループ自体を削除
+			return uc.groupRepo.Delete(ctx, groupID)
 		}
 	}
-	if !found {
-		return fmt.Errorf("新しいオーナーはグループのメンバーである必要がある")
-	}
 
-	group.OwnerID = newOwnerID
-	return uc.groupRepo.Save(ctx, group)
+	return uc.groupRepo.RemoveMember(ctx, groupID, userID)
 }
 
-// DeleteGroup は部屋を完全に削除する．オーナーのみ許可する．
-func (uc *GroupUsecase) DeleteGroup(ctx context.Context, groupID string, userID string) error {
-	group, err := uc.groupRepo.FindByID(ctx, groupID)
-	if err != nil {
+func (uc *GroupUsecase) DeleteGroup(ctx context.Context, groupID, userID string) error {
+	if err := uc.requireOwner(ctx, groupID, userID); err != nil {
 		return err
 	}
-	if group == nil {
-		return fmt.Errorf("グループが見つからない")
-	}
-
-	if group.OwnerID != userID {
-		return fmt.Errorf("この部屋を削除する権限がない（オーナーのみ可能）")
-	}
-
 	return uc.groupRepo.Delete(ctx, groupID)
 }
 
-// GetNotificationLogs は指定されたグループの通知履歴を取得する．
-func (uc *GroupUsecase) GetNotificationLogs(ctx context.Context, groupID string, limit int) ([]*domain.NotificationLog, error) {
+func (uc *GroupUsecase) GetNotificationLogs(ctx context.Context, groupID, userID string, limit int) ([]*domain.NotificationLog, error) {
+	if err := uc.requireMember(ctx, groupID, userID); err != nil {
+		return nil, err
+	}
 	return uc.logRepo.FindByGroupID(ctx, groupID, limit)
+}
+
+func (uc *GroupUsecase) requireMember(ctx context.Context, groupID, userID string) error {
+	role, err := uc.groupRepo.GetMemberRole(ctx, groupID, userID)
+	if err != nil {
+		return err
+	}
+	if role == "" {
+		return domain.NewForbidden("このグループへのアクセス権限がありません")
+	}
+	return nil
+}
+
+func (uc *GroupUsecase) requireOwner(ctx context.Context, groupID, userID string) error {
+	role, err := uc.groupRepo.GetMemberRole(ctx, groupID, userID)
+	if err != nil {
+		return err
+	}
+	if role != domain.RoleOwner {
+		return domain.NewForbidden("この操作はグループオーナーのみ実行できます")
+	}
+	return nil
+}
+
+func generateInviteCode() (string, error) {
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
