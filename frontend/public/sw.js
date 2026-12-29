@@ -27,6 +27,8 @@ self.addEventListener('push', (event) => {
   event.waitUntil(
     self.registration.showNotification(data.title, {
       body: data.body,
+      icon: '/favicon.png',
+      badge: '/favicon.png',
       data: { url: data.url },
       tag: 'uni-steps-notification',
       renotify: true,

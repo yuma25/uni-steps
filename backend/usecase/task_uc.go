@@ -169,8 +169,11 @@ func (uc *TaskUsecase) UpdateTask(ctx context.Context, taskID, operatorID string
 	}
 
 	if input.AssigneeIDs != nil {
-		// 担当者が 0 人になったら課題を自動削除
+		// 手動課題のみ，担当者が 0 人になったら自動削除
 		if len(input.AssigneeIDs) == 0 {
+			if existing.Source == domain.SourceGoogleClassroom {
+				return nil, domain.NewBadRequest("Google Classroom の課題は担当者を 0 人にできません")
+			}
 			if err := uc.taskRepo.Delete(ctx, taskID); err != nil {
 				return nil, err
 			}
@@ -238,6 +241,9 @@ func (uc *TaskUsecase) DeleteTask(ctx context.Context, taskID, operatorID string
 	}
 	if existing == nil {
 		return domain.NewNotFound("課題が見つかりません")
+	}
+	if existing.Source == domain.SourceGoogleClassroom {
+		return domain.NewBadRequest("Google Classroom の課題は削除できません")
 	}
 
 	role, err := uc.groupRepo.GetMemberRole(ctx, existing.GroupID, operatorID)

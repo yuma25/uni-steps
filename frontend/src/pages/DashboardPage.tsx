@@ -638,7 +638,7 @@ export function DashboardPage() {
               ) : (
                 activeTasks.map((t) => {
                   const completedCount = t.progresses.filter((p) => p.is_completed).length;
-                  const canModify = isOwner || t.creator_id === user.id;
+                  const canDelete = t.source === 'manual' && (isOwner || t.creator_id === user.id);
                   return (
                     <div key={t.id} className="task-item">
                       <div className="task-item-top">
@@ -704,7 +704,7 @@ export function DashboardPage() {
                           >
                             <Pencil size={13} />
                           </button>
-                          {canModify && (
+                          {canDelete && (
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
@@ -760,7 +760,7 @@ export function DashboardPage() {
                     const done = t.progresses.some((p) => p.user_id === user.id && p.is_completed);
                     const overdue = !!t.deadline && !done && isPast(new Date(t.deadline));
                     const completedCount = t.progresses.filter((p) => p.is_completed).length;
-                    const canModify = isOwner || t.creator_id === user.id;
+                    const canDelete = t.source === 'manual' && (isOwner || t.creator_id === user.id);
 
                     return (
                       <div
@@ -844,7 +844,7 @@ export function DashboardPage() {
                             >
                               <Pencil size={13} />
                             </button>
-                            {canModify && (
+                            {canDelete && (
                               <button
                                 type="button"
                                 className="btn btn-ghost btn-sm"

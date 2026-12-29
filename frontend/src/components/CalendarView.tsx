@@ -88,7 +88,8 @@ export function CalendarView({
   const isMyCompleted = (task: Task) =>
     task.progresses.some((p) => p.user_id === currentUserId && p.is_completed);
 
-  const canModify = (task: Task) => isOwner || task.creator_id === currentUserId;
+  const canDelete = (task: Task) =>
+    task.source === 'manual' && (isOwner || task.creator_id === currentUserId);
 
   const renderTaskCard = (task: Task) => {
     const done = isMyCompleted(task);
@@ -166,7 +167,7 @@ export function CalendarView({
             >
               <Pencil size={13} />
             </button>
-            {canModify(task) && (
+            {canDelete(task) && (
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
