@@ -1,10 +1,8 @@
 import axios from 'axios';
 
-// ローカル開発時は Vite プロキシ (/api -> localhost:8080) を使用し，
-// 本番ビルド時は VITE_API_BASE_URL（未指定時は Render 本番 URL）を使用する．
-export const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ||
-  (import.meta.env.PROD ? 'https://uni-steps.onrender.com' : '');
+// ローカル開発時は Vite プロキシ，本番は Vercel Rewrites (/api/* -> Render) により
+// 常に同一オリジン (/api/...) で通信し，ファーストパーティ HttpOnly Cookie を確実に動作させる．
+export const API_BASE_URL = '';
 
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,

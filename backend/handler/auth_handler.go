@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,11 +19,18 @@ import (
 
 const oauthStateCookieName = "oauth_state"
 
+type pendingExchange struct {
+	sessionToken string
+	sessionExp   time.Time
+	codeExp      time.Time
+}
+
 // AuthHandler は Google OAuth 2.0 およびセッション認証エンドポイントを担当する．
 type AuthHandler struct {
-	authUC   *usecase.AuthUsecase
-	oauthCfg *oauth2.Config
-	cfg      *infra.Config
+	authUC        *usecase.AuthUsecase
+	oauthCfg      *oauth2.Config
+	cfg           *infra.Config
+	exchangeCodes sync.Map // map[string]pendingExchange (1回使い切り・2分有効)
 }
 
 func NewAuthHandler(e *echo.Echo, authUC *usecase.AuthUsecase, oauthCfg *oauth2.Config, cfg *infra.Config, authMW echo.MiddlewareFunc) {
@@ -34,6 +42,7 @@ func NewAuthHandler(e *echo.Echo, authUC *usecase.AuthUsecase, oauthCfg *oauth2.
 
 	e.GET("/api/auth/google/login", h.GoogleLogin)
 	e.GET("/api/auth/google/callback", h.GoogleCallback)
+	e.POST("/api/auth/exchange", h.ExchangeSession)
 	e.POST("/api/auth/logout", h.Logout, authMW)
 	e.GET("/api/me", h.GetMe, authMW)
 }
@@ -53,11 +62,8 @@ func (h *AuthHandler) isSecureRequest(c echo.Context) bool {
 		c.Request().Header.Get("X-Forwarded-Proto") == "https"
 }
 
-func (h *AuthHandler) sessionCookieSameSite(isSecure bool) http.SameSite {
-	if isSecure {
-		// Vercel (uni-steps.vercel.app) <-> Render (uni-steps.onrender.com) 間で Cookie を送信可能にする
-		return http.SameSiteNoneMode
-	}
+func (h *AuthHandler) sessionCookieSameSite(_ bool) http.SameSite {
+	// Vercel Rewrites / Vite Proxy による同一オリジン通信のため常に Lax で安全に動作する
 	return http.SameSiteLaxMode
 }
 
@@ -150,15 +156,12 @@ func (h *AuthHandler) GoogleCallback(c echo.Context) error {
 		return err
 	}
 
-	// HttpOnly セッション Cookie を発行（URL に user_id を露出しない）
-	c.SetCookie(&http.Cookie{
-		Name:     SessionCookieName,
-		Value:    rawSessionToken,
-		Expires:  expiresAt,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   isSecure,
-		SameSite: h.sessionCookieSameSite(isSecure),
+	// ワンタイム交換コードを発行し，フロントの同一オリジン (/api/auth/exchange) でファーストパーティ Cookie を確定させる
+	exchangeCode := uuid.NewString()
+	h.exchangeCodes.Store(exchangeCode, pendingExchange{
+		sessionToken: rawSessionToken,
+		sessionExp:   expiresAt,
+		codeExp:      time.Now().Add(2 * time.Minute),
 	})
 
 	frontendURL := h.cfg.FrontendURL
@@ -166,7 +169,39 @@ func (h *AuthHandler) GoogleCallback(c echo.Context) error {
 	if strings.HasPrefix(host, "localhost") || strings.HasPrefix(host, "127.0.0.1") {
 		frontendURL = "http://localhost:5173"
 	}
-	return c.Redirect(http.StatusTemporaryRedirect, strings.TrimRight(frontendURL, "/")+"/select-group")
+	return c.Redirect(http.StatusTemporaryRedirect, strings.TrimRight(frontendURL, "/")+"/auth/complete?code="+exchangeCode)
+}
+
+// ExchangeSession はワンタイム交換コードを 1 回だけ消費し，フロントエンド同一オリジン用の HttpOnly Cookie を発行する．
+func (h *AuthHandler) ExchangeSession(c echo.Context) error {
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := c.Bind(&req); err != nil || strings.TrimSpace(req.Code) == "" {
+		return domain.NewBadRequest("認証コードが指定されていません")
+	}
+
+	raw, ok := h.exchangeCodes.LoadAndDelete(strings.TrimSpace(req.Code))
+	if !ok {
+		return domain.NewUnauthorized("認証コードが無効または使用済みです")
+	}
+	entry := raw.(pendingExchange)
+	if time.Now().After(entry.codeExp) {
+		return domain.NewUnauthorized("認証コードの有効期限が切れました。再度ログインしてください")
+	}
+
+	isSecure := h.isSecureRequest(c)
+	c.SetCookie(&http.Cookie{
+		Name:     SessionCookieName,
+		Value:    entry.sessionToken,
+		Expires:  entry.sessionExp,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isSecure,
+		SameSite: h.sessionCookieSameSite(isSecure),
+	})
+
+	return c.NoContent(http.StatusNoContent)
 }
 
 // Logout はセッションを DB から削除し，Cookie をクリアする．

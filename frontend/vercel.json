@@ -1,5 +1,7 @@
 {
   "rewrites": [
+    { "source": "/api/:path*", "destination": "https://uni-steps.onrender.com/api/:path*" },
+    { "source": "/health", "destination": "https://uni-steps.onrender.com/health" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }

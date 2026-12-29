@@ -16,6 +16,9 @@ export const authApi = {
     const { data } = await apiClient.get<MeInfo>('/api/me');
     return data;
   },
+  exchangeSession: async (code: string): Promise<void> => {
+    await apiClient.post('/api/auth/exchange', { code });
+  },
   logout: async (): Promise<void> => {
     await apiClient.post('/api/auth/logout');
   },

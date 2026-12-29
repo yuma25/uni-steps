@@ -14,7 +14,11 @@ export function LoginPage() {
   }, [user, loading, navigate]);
 
   const handleGoogleLogin = () => {
-    window.location.href = `${API_BASE_URL}/api/auth/google/login`;
+    // OAuth の state Cookie と callback ドメインを一致させるため，本番は Render を直接開く
+    const oauthBase = import.meta.env.PROD
+      ? import.meta.env.VITE_API_BASE_URL || 'https://uni-steps.onrender.com'
+      : API_BASE_URL;
+    window.location.href = `${oauthBase}/api/auth/google/login`;
   };
 
   return (
